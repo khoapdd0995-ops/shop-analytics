@@ -1,4 +1,4 @@
-"""Tính hành vi mua hàng RFM theo từng khách, chưa thực hiện phân cụm."""
+"""Tính RFM và gom nhóm khách hàng bằng K-Means tự viết."""
 
 import numpy as np
 import pandas as pd
@@ -58,3 +58,101 @@ def calculate_rfm(
     })
     result.attrs["snapshot_date"] = cutoff
     return result
+
+
+def _kmeans_array(data, name):
+    """Kiểm tra đặc trưng số để khoảng cách giữa khách hàng có ý nghĩa."""
+    try:
+        array = np.asarray(data)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{name} phải là mảng số có các hàng cùng độ dài.") from error
+    if array.size == 0:
+        raise ValueError(f"{name} không được rỗng.")
+    if array.dtype.kind not in "iuf":
+        raise ValueError(f"{name} phải chỉ chứa số thực.")
+    if array.ndim not in (1, 2):
+        raise ValueError(f"{name} phải là mảng một chiều hoặc hai chiều.")
+    array = array.astype(float)
+    if not np.isfinite(array).all():
+        raise ValueError(f"{name} không được chứa NaN hoặc vô hạn.")
+    return array.reshape(-1, 1) if array.ndim == 1 else array
+
+
+def _squared_distances(data, centroids):
+    """Bình phương khoảng cách giữ nguyên tâm gần nhất và dùng tính inertia."""
+    with np.errstate(over="ignore", invalid="ignore"):
+        distances = np.sum((data[:, None, :] - centroids[None, :, :]) ** 2, axis=2)
+    if not np.isfinite(distances).all():
+        raise ValueError("Giá trị dữ liệu quá lớn để tính khoảng cách; hãy chuẩn hóa trước.")
+    return distances
+
+
+def kmeans(
+    data, k, *, seed=42, max_iter=100, tol=1e-4, n_init=10,
+    initial_centroids=None,
+):
+    """Gom khách gần nhau: chọn tâm, gán nhóm rồi cập nhật tâm bằng trung bình.
+
+    Mỗi hàng là một khách; mảng 1D được hiểu là nhiều khách với một đặc trưng.
+    Khởi tạo bằng k chỉ số khác nhau, lặp đến khi tâm dịch chuyển tối đa <= tol
+    hoặc hết max_iter. Cụm rỗng lấy điểm xa tâm đang gán nhất; các cụm rỗng
+    trong cùng vòng lấy các điểm khác nhau. Nếu dữ liệu trùng nhau, số nhóm
+    có khách thực tế có thể ít hơn k.
+    Chạy n_init lần, chọn inertia nhỏ nhất. Nếu truyền initial_centroids,
+    chỉ chạy một lần với các tâm đó để đối chiếu bằng tay.
+    Trả (labels, centroids, inertia, n_iter) của lần tốt nhất; nhãn và inertia
+    luôn tính theo tâm cuối, kể cả khi chạm giới hạn vòng lặp.
+    """
+    values = _kmeans_array(data, "Dữ liệu")
+    for name, value in (("k", k), ("max_iter", max_iter), ("n_init", n_init)):
+        if (isinstance(value, (bool, np.bool_))
+                or not isinstance(value, (int, np.integer)) or value < 1):
+            raise ValueError(f"{name} phải là số nguyên lớn hơn hoặc bằng 1.")
+    if k > len(values):
+        raise ValueError("k không được lớn hơn số điểm dữ liệu.")
+    if (isinstance(seed, (bool, np.bool_))
+            or not isinstance(seed, (int, np.integer)) or seed < 0):
+        raise ValueError("Seed phải là số nguyên không âm.")
+    if (isinstance(tol, (bool, np.bool_))
+            or not isinstance(tol, (int, float, np.integer, np.floating))
+            or not np.isfinite(tol) or tol < 0):
+        raise ValueError("Ngưỡng dừng tol phải là số hữu hạn không âm.")
+    starting = None
+    if initial_centroids is not None:
+        starting = _kmeans_array(initial_centroids, "Tâm khởi tạo")
+        if starting.shape != (k, values.shape[1]):
+            raise ValueError("Tâm khởi tạo phải có k hàng và cùng số cột với dữ liệu.")
+
+    rng = np.random.default_rng(seed)
+    best = None
+    for _ in range(1 if starting is not None else n_init):
+        centroids = (starting.copy() if starting is not None
+                     else values[rng.choice(len(values), size=k, replace=False)].copy())
+        for iteration in range(1, max_iter + 1):
+            distances = _squared_distances(values, centroids)
+            labels = np.argmin(distances, axis=1)
+            updated = np.empty_like(centroids)
+            empty = []
+            for cluster in range(k):
+                members = values[labels == cluster]
+                if len(members):
+                    updated[cluster] = members.mean(axis=0)
+                else:
+                    empty.append(cluster)
+            if empty:
+                assigned_distances = distances[np.arange(len(values)), labels]
+                farthest = np.argsort(-assigned_distances, kind="stable")
+                for cluster, point in zip(empty, farthest):
+                    updated[cluster] = values[point]
+            shift = np.linalg.norm(updated - centroids, axis=1).max()
+            centroids = updated
+            if shift <= tol:
+                break
+        distances = _squared_distances(values, centroids)
+        labels = np.argmin(distances, axis=1)
+        inertia = float(np.sum(distances[np.arange(len(values)), labels]))
+        if not np.isfinite(inertia):
+            raise ValueError("Tổng khoảng cách quá lớn; hãy chuẩn hóa dữ liệu trước.")
+        if best is None or inertia < best[2]:
+            best = (labels.copy(), centroids.copy(), inertia, iteration)
+    return best
