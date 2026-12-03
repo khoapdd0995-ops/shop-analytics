@@ -12,6 +12,9 @@ import plotly.graph_objects as go
 from src.data import clean_orders, read_orders, validate_columns
 from src.ml import fit_zscore, transform_zscore
 from src.rfm import calculate_rfm, choose_k, kmeans, summarize_clusters
+from src.rules import (
+    apriori, association_rules, build_baskets, format_itemset, rules_for_product,
+)
 
 
 ROLES = {
@@ -45,6 +48,24 @@ def cached_choose_k(normalized, k_max, seed=42):
     return choose_k(normalized, k_min=2, k_max=k_max, seed=seed)
 
 
+@st.cache_data(show_spinner=False, max_entries=3)
+def cached_baskets(clean, order_col, product_col):
+    """Giữ giỏ hàng để đổi ngưỡng không phải dựng lại ma trận đơn và sản phẩm."""
+    return build_baskets(clean, order_col=order_col, product_col=product_col)
+
+
+@st.cache_data(show_spinner=False, max_entries=5)
+def cached_apriori(baskets, min_support, max_len, max_items=300):
+    """Giữ tập phổ biến để đổi confidence không cần đếm support lại."""
+    return apriori(baskets, min_support=min_support, max_len=max_len, max_items=max_items)
+
+
+def clear_association_results():
+    """Xóa luật cũ khi dữ liệu hoặc ngưỡng đổi để không gợi ý combo từ nguồn cũ."""
+    for key in ("association_result", "association_signature", "association_product"):
+        st.session_state.pop(key, None)
+
+
 def clear_segmentation():
     """Xóa phân cụm và tên nhóm cũ khi đầu vào đổi để tránh gắn nhãn nhầm khách."""
     st.session_state.pop("segmentation_result", None)
@@ -75,6 +96,8 @@ def clear_clean_data():
         st.session_state.pop(key, None)
     clear_segmentation()
     st.session_state.pop("rfm_snapshot_date", None)
+    clear_association_results()
+    st.session_state.pop("rules_product_column", None)
 
 
 def render_segmentation():
@@ -261,6 +284,131 @@ def render_segmentation():
     )
 
 
+def render_association():
+    """Hiển thị luật và gợi ý mua kèm, chỉ gọi src cho phần khai thác dữ liệu."""
+    st.divider()
+    st.header("Luật kết hợp")
+    if "clean_data" not in st.session_state or st.session_state["clean_data"].empty:
+        clear_association_results()
+        st.info("Hãy quay lại phần chuẩn bị dữ liệu, chọn cột và bấm Làm sạch dữ liệu trước khi tìm luật kết hợp.")
+        return
+    clean = st.session_state["clean_data"]
+    mapping = st.session_state["column_mapping"]
+    available = list(clean.columns)
+    default_column = mapping["product_col"]
+    for column in available:
+        normalized = normalize_name(column)
+        if "name" in normalized or "ten" in normalized:
+            default_column = column
+            break
+    product_col = st.selectbox(
+        "Cột dùng làm tên sản phẩm trong luật", available,
+        index=available.index(default_column), key="rules_product_column",
+    )
+    min_support = st.slider("Ngưỡng support", 0.01, 0.5, 0.1, 0.01)
+    min_confidence = st.slider("Ngưỡng confidence", 0.1, 1.0, 0.5, 0.05)
+    max_len = st.slider("Độ dài tập sản phẩm tối đa", 2, 4, 3)
+    max_items = 300
+    signature = (
+        st.session_state["cleaning_signature"], product_col,
+        min_support, min_confidence, max_len, max_items,
+    )
+    if st.session_state.get("association_signature") != signature:
+        clear_association_results()
+    same_column = product_col == mapping["order_col"]
+    if same_column:
+        st.warning("Cột sản phẩm phải khác cột mã đơn. Hãy chọn lại cột tên hoặc mã sản phẩm.")
+    if st.button("Tìm luật", disabled=same_column, type="primary"):
+        clear_association_results()
+        try:
+            with st.spinner("Đang dựng giỏ hàng và tìm luật kết hợp..."):
+                baskets, products = cached_baskets(clean, mapping["order_col"], product_col)
+                if len(baskets) < 2:
+                    st.error("Dữ liệu chỉ có một đơn hàng. Cần ít nhất 2 đơn để tìm gợi ý mua kèm; hãy bổ sung dữ liệu và làm sạch lại.")
+                    return
+                frequent = cached_apriori(baskets, min_support, max_len, max_items)
+                rules = association_rules(frequent, min_confidence=min_confidence)
+            st.session_state["association_result"] = {
+                "rules": rules, "frequent_itemsets": frequent,
+                "n_orders": len(baskets), "products": products,
+                "product_col": product_col,
+            }
+            st.session_state["association_signature"] = signature
+        except ValueError as error:
+            st.error(str(error))
+            return
+        except Exception:
+            st.error("Không tìm được luật từ dữ liệu hiện tại. Hãy kiểm tra cột mã đơn, tên sản phẩm và thử tăng ngưỡng support để giảm số tổ hợp.")
+            return
+
+    result = st.session_state.get("association_result")
+    if result is None:
+        st.info("Chọn cột sản phẩm, điều chỉnh các ngưỡng rồi bấm Tìm luật.")
+        return
+    orders_metric, products_metric = st.columns(2)
+    orders_metric.metric("Số đơn", result["n_orders"])
+    products_metric.metric("Số sản phẩm khác nhau", len(result["products"]))
+    if len(result["products"]) > max_items:
+        st.info(f"Có hơn {max_items} sản phẩm. Apriori loại sản phẩm hiếm theo support, rồi chỉ giữ tối đa {max_items} sản phẩm bán chạy nhất theo số đơn để tìm combo.")
+    st.caption("Support: tỉ lệ đơn có cả hai vế. Confidence: tỉ lệ mua thêm vế phải khi đã có đủ vế trái. Lift > 1 thể hiện liên hệ mua chung cao hơn mức thông thường, không chứng minh quan hệ nhân quả.")
+    rules = result["rules"]
+    if rules.empty:
+        st.info("Chưa tìm được luật với các ngưỡng hiện tại. Hãy hạ support hoặc confidence rồi bấm Tìm luật lại; kiểm tra các đơn có chứa nhiều sản phẩm hay không.")
+        return
+
+    display = rules.copy()
+    display["antecedents"] = display["antecedents"].map(format_itemset)
+    display["consequents"] = display["consequents"].map(format_itemset)
+    display = display.rename(columns={"antecedents": "Vế trái", "consequents": "Vế phải"})
+    st.subheader("Các luật mua chung")
+    st.dataframe(display.style.format({
+        "support": "{:.3f}", "confidence": "{:.3f}", "lift": "{:.2f}",
+    }), hide_index=True)
+    st.download_button(
+        "Tải luật kết hợp CSV", data=display.to_csv(index=False).encode("utf-8-sig"),
+        file_name="association_rules.csv", mime="text/csv",
+    )
+
+    top = display.head(10).copy()
+    top["Luật"] = top["Vế trái"] + " → " + top["Vế phải"]
+    bars = px.bar(
+        top, x="lift", y="Luật", orientation="h", title="10 luật có lift cao nhất",
+        hover_data=["support", "confidence"],
+    )
+    bars.update_yaxes(categoryorder="array", categoryarray=top["Luật"].tolist(), autorange="reversed")
+    st.plotly_chart(bars, use_container_width=True)
+    st.plotly_chart(px.scatter(
+        display, x="confidence", y="support", color="lift",
+        hover_data=["Vế trái", "Vế phải"], title="Support theo confidence, màu thể hiện lift",
+        labels={"confidence": "Confidence", "support": "Support", "lift": "Lift"},
+    ), use_container_width=True)
+
+    st.subheader("Khách mua sản phẩm này thường mua kèm")
+    product = st.selectbox(
+        "Chọn một sản phẩm", result["products"], format_func=str, key="association_product",
+    )
+    suggestions = rules_for_product(rules, product)
+    if suggestions.empty:
+        st.info("Chưa có luật nào chứa sản phẩm này ở vế trái. Hãy thử sản phẩm khác hoặc hạ ngưỡng tìm luật.")
+        return
+    recommendation_table = suggestions[["antecedents", "consequents", "confidence", "lift"]].copy()
+    recommendation_table["antecedents"] = recommendation_table["antecedents"].map(format_itemset)
+    recommendation_table["consequents"] = recommendation_table["consequents"].map(format_itemset)
+    recommendation_table = recommendation_table.rename(columns={
+        "antecedents": "Đã mua đủ", "consequents": "Sản phẩm gợi ý",
+    })
+    st.dataframe(recommendation_table.style.format({
+        "confidence": "{:.3f}", "lift": "{:.2f}",
+    }), hide_index=True)
+    first = suggestions.iloc[0]
+    st.write(
+        f"Trong {first['confidence'] * 100:.1f}% đơn có đủ {format_itemset(first['antecedents'])} "
+        f"thì có thêm {format_itemset(first['consequents'])}; tỉ lệ này bằng "
+        f"{first['lift']:.2f} lần mức trung bình của toàn bộ đơn hàng."
+    )
+    st.caption("Luật có nhiều sản phẩm ở vế trái chỉ áp dụng khi đơn đã có đủ các sản phẩm đó, không chỉ riêng sản phẩm đang chọn.")
+
+
 def main():
     """Điều phối giao diện, dùng module data cho toàn bộ xử lý dữ liệu."""
     st.set_page_config(page_title="Dữ liệu đơn hàng", layout="wide")
@@ -367,6 +515,8 @@ def main():
             "cleaning_signature": signature,
         })
         clear_segmentation()
+        clear_association_results()
+        st.session_state.pop("rules_product_column", None)
 
     if "clean_data" in st.session_state:
         clean = st.session_state["clean_data"]
@@ -393,6 +543,7 @@ if __name__ == "__main__":
     try:
         main()
         render_segmentation()
+        render_association()
     except Exception:
         clear_clean_data()
         st.error("Không thể hiển thị dữ liệu hiện tại. Hãy kiểm tra file và các cột đã chọn, sau đó tải lại.")

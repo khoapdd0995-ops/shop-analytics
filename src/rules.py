@@ -161,3 +161,34 @@ def association_rules(frequent_itemsets, min_confidence=0.3):
     return pd.DataFrame(rows, columns=RULE_COLUMNS).sort_values(
         ["lift", "confidence"], ascending=[False, False], kind="stable"
     ).reset_index(drop=True)
+
+
+def format_itemset(items):
+    """Sắp tên món để cùng một combo luôn được hiển thị giống nhau."""
+    if not isinstance(items, (frozenset, set, tuple, list)):
+        raise ValueError("Tập sản phẩm phải là frozenset, tuple hoặc list.")
+    return ", ".join(sorted(map(str, items)))
+
+
+def rules_for_product(rules, product, top_n=10):
+    """Gợi ý luật có món đã mua ở vế trái, ưu tiên lift rồi confidence cao.
+
+    Chỉ làm tròn lift 6 chữ số khi so sánh; giữ nguyên số gốc trong kết quả.
+    Luật nhiều món ở vế trái chỉ áp dụng khi giỏ đã có đủ các món đó.
+    """
+    if (isinstance(top_n, (bool, np.bool_))
+            or not isinstance(top_n, (int, np.integer)) or top_n < 1):
+        raise ValueError("top_n phải là số nguyên lớn hơn hoặc bằng 1.")
+    if rules.empty:
+        return rules.iloc[:0].copy() if len(rules.columns) else pd.DataFrame(columns=RULE_COLUMNS)
+    if not set(RULE_COLUMNS).issubset(rules.columns):
+        raise ValueError("Bảng luật thiếu cột vế trái, vế phải, support, confidence hoặc lift.")
+    selected = rules.loc[rules["antecedents"].map(lambda items: product in items)].copy()
+    if selected.empty:
+        return selected.reset_index(drop=True)
+    # Dùng chỉ mục tạm riêng để không ghi đè cột nào của bảng đầu vào.
+    ordering = pd.DataFrame({
+        "rounded_lift": selected["lift"].to_numpy().round(6),
+        "confidence": selected["confidence"].to_numpy(),
+    }).sort_values(["rounded_lift", "confidence"], ascending=False, kind="stable").index
+    return selected.iloc[ordering[:top_n]].reset_index(drop=True)

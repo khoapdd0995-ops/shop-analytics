@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.rules import apriori, association_rules, build_baskets
+from src.rules import apriori, association_rules, build_baskets, format_itemset, rules_for_product
 
 
 @pytest.fixture
@@ -160,3 +160,63 @@ def test_non_boolean_matrix():
     """Không âm thầm hiểu số lượng mua là giá trị boolean."""
     with pytest.raises(ValueError, match="ma trận boolean"):
         apriori([[1, 0], [1, 1]])
+
+
+@pytest.mark.parametrize("items", [frozenset({"B", "A"}), ("B", "A"), ["A", "B"], ["B", "A"]])
+def test_format_itemset_stable_order(items):
+    """Cùng combo phải hiện A, B dù kiểu tập và thứ tự đầu vào khác nhau."""
+    assert format_itemset(items) == "A, B"
+
+
+def test_format_itemset_empty():
+    """Tập rỗng hiển thị chuỗi rỗng thay vì ký hiệu kỹ thuật."""
+    assert format_itemset(frozenset()) == ""
+
+
+def test_rules_for_product_hand_calculated_order(orders):
+    """Món A cho đúng năm luật, hòa lift 1.25 thì confidence 0.75 đứng trước 0.5."""
+    baskets, _ = build_baskets(orders, order_col="don", product_col="hang")
+    rules = association_rules(apriori(baskets, min_support=0.4), min_confidence=0.3)
+    original = rules.copy(deep=True)
+    actual = rules_for_product(rules, "A")
+    assert list(zip(actual.antecedents, actual.consequents)) == [
+        (frozenset("A"), frozenset("C")),
+        (frozenset("A"), frozenset("BC")),
+        (frozenset("AB"), frozenset("C")),
+        (frozenset("A"), frozenset("B")),
+        (frozenset("AC"), frozenset("B")),
+    ]
+    np.testing.assert_allclose(actual.lift, [1.25, 1.25, 10 / 9, 0.9375, 5 / 6])
+    np.testing.assert_allclose(actual.confidence, [0.75, 0.5, 2 / 3, 0.75, 2 / 3])
+    pd.testing.assert_frame_equal(rules_for_product(rules, "A", top_n=2), actual.iloc[:2])
+    assert rules_for_product(rules, "Z").empty
+    assert rules_for_product(rules, "Z").columns.tolist() == rules.columns.tolist()
+    pd.testing.assert_frame_equal(rules, original)
+
+
+def test_rules_for_product_rounds_only_sort_key():
+    """Sai số lift cực nhỏ không được lấn thứ tự confidence, số gốc không đổi."""
+    rules = pd.DataFrame({
+        "antecedents": [frozenset("A"), frozenset("A")],
+        "consequents": [frozenset("B"), frozenset("C")],
+        "support": [0.2, 0.3], "confidence": [0.5, 0.75],
+        "lift": [1.25000000001, 1.25],
+    }, index=[7, 7])
+    result = rules_for_product(rules, "A")
+    assert result.consequents.tolist() == [frozenset("C"), frozenset("B")]
+    assert result.lift.tolist() == [1.25, 1.25000000001]
+
+
+def test_rules_for_product_empty_table(orders):
+    """Bảng luật rỗng vẫn giữ đúng cột để giao diện hiển thị thông báo."""
+    baskets, _ = build_baskets(orders, order_col="don", product_col="hang")
+    empty = association_rules(apriori(baskets, min_support=1))
+    result = rules_for_product(empty, "A")
+    assert result.empty and result.columns.tolist() == empty.columns.tolist()
+
+
+@pytest.mark.parametrize("top_n", [0, -1, 1.5])
+def test_rules_for_product_invalid_limit(top_n):
+    """Số luật gợi ý cần là số nguyên dương để tránh cắt bảng sai."""
+    with pytest.raises(ValueError, match="top_n"):
+        rules_for_product(pd.DataFrame(), "A", top_n=top_n)
