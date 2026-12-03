@@ -1,4 +1,4 @@
-"""Chuẩn hóa và chia dữ liệu bằng NumPy để huấn luyện, đánh giá riêng biệt."""
+"""Chuẩn hóa, chia dữ liệu và đánh giá phân loại bằng NumPy."""
 
 import numpy as np
 
@@ -156,3 +156,77 @@ def train_test_split(data, labels=None, *, test_size=0.2, seed=42, stratify=Fals
     if targets is not None:
         result += (targets[train_indices], targets[test_indices])
     return result
+
+
+def _label_vector(values, name):
+    """Kiểm tra nhãn để không tính nhầm kết quả đánh giá khách rời bỏ."""
+    try:
+        array = np.asarray(values)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{name} phải là mảng nhãn một chiều hợp lệ.") from error
+    if array.size == 0:
+        raise ValueError(f"{name} không được là mảng rỗng.")
+    if array.ndim != 1:
+        raise ValueError(f"{name} phải là mảng một chiều.")
+    if array.dtype.kind not in "biufUS":
+        raise ValueError(f"{name} chỉ được chứa nhãn số hoặc chuỗi, không chứa giá trị thiếu.")
+    if array.dtype.kind in "iuf" and not np.isfinite(array).all():
+        raise ValueError(f"{name} không được chứa NaN hoặc vô hạn.")
+    if array.dtype.kind in "US" and (np.char.strip(array.astype(str)) == "").any():
+        raise ValueError(f"{name} không được chứa nhãn rỗng.")
+    return array
+
+
+def confusion_matrix(y_true, y_pred, *, positive_label=1):
+    """Đếm TP/FP/TN/FN, coi nhãn dương là khách rời bỏ.
+
+    TP: báo rời bỏ đúng; FP: báo rời bỏ nhầm; TN: báo ở lại đúng;
+    FN: bỏ sót khách rời bỏ. Trả dict có bốn khóa TP, FP, TN, FN.
+    Cho phép chỉ xuất hiện một lớp, nhưng không gộp nhiều lớp âm thành một.
+    """
+    actual = _label_vector(y_true, "Nhãn thật")
+    predicted = _label_vector(y_pred, "Nhãn dự đoán")
+    if len(actual) != len(predicted):
+        raise ValueError("Nhãn thật và nhãn dự đoán phải có cùng độ dài.")
+    positive = np.asarray(positive_label)
+    if positive.ndim != 0:
+        raise ValueError("Nhãn dương phải là một giá trị đơn.")
+    _label_vector(positive.reshape(1), "Nhãn dương")
+    text_labels = actual.dtype.kind in "US"
+    if (predicted.dtype.kind in "US") != text_labels or (positive.dtype.kind in "US") != text_labels:
+        raise ValueError("Nhãn thật, nhãn dự đoán và nhãn dương phải cùng kiểu số hoặc cùng kiểu chuỗi.")
+    all_labels = np.unique(np.concatenate([actual, predicted]))
+    if np.count_nonzero(all_labels != positive_label) > 1:
+        raise ValueError("Phân loại nhị phân chỉ cho phép nhãn dương và một nhãn âm.")
+    actual_positive = actual == positive_label
+    predicted_positive = predicted == positive_label
+    return {
+        "TP": int(np.count_nonzero(actual_positive & predicted_positive)),
+        "FP": int(np.count_nonzero(~actual_positive & predicted_positive)),
+        "TN": int(np.count_nonzero(~actual_positive & ~predicted_positive)),
+        "FN": int(np.count_nonzero(actual_positive & ~predicted_positive)),
+    }
+
+
+def classification_metrics(confusion):
+    """Tính độ đo từ dict TP/FP/TN/FN; mẫu số bằng 0 thì trả 0.
+
+    Accuracy: tỉ lệ khách được đoán đúng. Precision: trong số khách báo rời
+    bỏ, bao nhiêu thực sự rời bỏ. Recall: phát hiện được bao nhiêu khách
+    thực sự rời bỏ. F1: trung bình điều hòa, cân bằng precision và recall.
+    """
+    try:
+        counts = [confusion[key] for key in ("TP", "FP", "TN", "FN")]
+    except (KeyError, TypeError, IndexError) as error:
+        raise ValueError("Ma trận nhầm lẫn phải có đủ các khóa TP, FP, TN, FN.") from error
+    if any(isinstance(value, (bool, np.bool_))
+           or not isinstance(value, (int, np.integer)) or value < 0 for value in counts):
+        raise ValueError("TP, FP, TN, FN phải là số nguyên không âm.")
+    tp, fp, tn, fn = map(int, counts)
+    total = tp + fp + tn + fn
+    return {
+        "accuracy": (tp + tn) / total if total else 0.0,
+        "precision": tp / (tp + fp) if tp + fp else 0.0,
+        "recall": tp / (tp + fn) if tp + fn else 0.0,
+        "f1": 2 * tp / (2 * tp + fp + fn) if 2 * tp + fp + fn else 0.0,
+    }

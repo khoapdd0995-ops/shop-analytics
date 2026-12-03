@@ -3,7 +3,10 @@
 import numpy as np
 import pytest
 
-from src.ml import fit_zscore, train_test_split, transform_zscore
+from src.ml import (
+    classification_metrics, confusion_matrix, fit_zscore,
+    train_test_split, transform_zscore,
+)
 
 
 def test_population_mean_std_and_zscores():
@@ -257,3 +260,96 @@ def test_split_invalid_seed(seed):
     """Báo lỗi tiếng Việt khi seed không phải số nguyên không âm."""
     with pytest.raises(ValueError, match="Seed"):
         train_test_split(np.arange(10), seed=seed)
+
+
+def test_binary_metrics_hand_calculated():
+    """10 khách có TP=2, FP=1, TN=5, FN=2, đối chiếu bốn độ đo bằng tay."""
+    actual = np.array([1, 1, 1, 1, 0, 0, 0, 0, 0, 0])
+    predicted = np.array([1, 1, 0, 0, 1, 0, 0, 0, 0, 0])
+    actual_before, predicted_before = actual.copy(), predicted.copy()
+    matrix = confusion_matrix(actual, predicted)
+    assert matrix == {"TP": 2, "FP": 1, "TN": 5, "FN": 2}
+    metrics = classification_metrics(matrix)
+    assert metrics == pytest.approx({
+        "accuracy": 0.7, "precision": 2 / 3, "recall": 0.5, "f1": 4 / 7,
+    })
+    assert round(metrics["precision"], 4) == 0.6667
+    assert round(metrics["f1"], 4) == 0.5714
+    np.testing.assert_array_equal(actual, actual_before)
+    np.testing.assert_array_equal(predicted, predicted_before)
+
+
+def test_no_positive_predictions():
+    """Không báo khách nào rời bỏ: precision, recall, F1 bằng 0."""
+    matrix = confusion_matrix([1, 1, 0, 0], [0, 0, 0, 0])
+    assert matrix == {"TP": 0, "FP": 0, "TN": 2, "FN": 2}
+    with np.errstate(divide="raise", invalid="raise"):
+        metrics = classification_metrics(matrix)
+    assert metrics == {"accuracy": 0.5, "precision": 0, "recall": 0, "f1": 0}
+
+
+@pytest.mark.parametrize("actual,predicted,expected", [
+    ([0, 0], [0, 0], {"accuracy": 1, "precision": 0, "recall": 0, "f1": 0}),
+    ([0, 0], [1, 1], {"accuracy": 0, "precision": 0, "recall": 0, "f1": 0}),
+    ([1, 1], [1, 1], {"accuracy": 1, "precision": 1, "recall": 1, "f1": 1}),
+])
+def test_single_class_metrics(actual, predicted, expected):
+    """Một lớp vẫn đánh giá được, kể cả khi không có khách thực sự rời bỏ."""
+    with np.errstate(divide="raise", invalid="raise"):
+        assert classification_metrics(confusion_matrix(actual, predicted)) == expected
+
+
+def test_all_zero_confusion():
+    """Ma trận toàn 0 trả bốn độ đo 0 mà không chia cho 0."""
+    with np.errstate(divide="raise", invalid="raise"):
+        assert classification_metrics({"TP": 0, "FP": 0, "TN": 0, "FN": 0}) == {
+            "accuracy": 0, "precision": 0, "recall": 0, "f1": 0,
+        }
+
+
+@pytest.mark.parametrize("actual,predicted,positive", [
+    ([0, 0, 1, 1], [0, 1, 0, 1], 0),
+    (["roi_bo", "roi_bo", "o_lai", "o_lai"],
+     ["roi_bo", "o_lai", "roi_bo", "o_lai"], "roi_bo"),
+])
+def test_custom_positive_label(actual, predicted, positive):
+    """Đổi nhãn dương vẫn đếm đúng bốn nhóm khách."""
+    assert confusion_matrix(actual, predicted, positive_label=positive) == {
+        "TP": 1, "FP": 1, "TN": 1, "FN": 1,
+    }
+
+
+def test_confusion_mismatched_lengths():
+    """Không thể ghép khách thật với dự đoán khi số mẫu khác nhau."""
+    with pytest.raises(ValueError, match="cùng độ dài"):
+        confusion_matrix([1, 0], [1])
+
+
+@pytest.mark.parametrize("actual,predicted", [([], []), ([], [1]), ([1], [])])
+def test_confusion_empty_arrays(actual, predicted):
+    """Mảng nhãn rỗng phải báo lỗi tiếng Việt thay vì tính kết quả giả."""
+    with pytest.raises(ValueError, match="mảng rỗng"):
+        confusion_matrix(actual, predicted)
+
+
+@pytest.mark.parametrize("actual,predicted,message", [
+    ([[1], [0]], [1, 0], "một chiều"),
+    ([1, 0], [1, np.nan], "NaN"),
+    ([1, None], [1, 0], "giá trị thiếu"),
+    ([1, 0, 2], [1, 0, 2], "nhị phân"),
+    ([0, 2], [0, 2], "nhị phân"),
+])
+def test_confusion_invalid_labels(actual, predicted, message):
+    """Chặn nhãn thiếu hoặc nhiều lớp để số đếm nhị phân không bị sai."""
+    with pytest.raises(ValueError, match=message):
+        confusion_matrix(actual, predicted)
+
+
+@pytest.mark.parametrize("matrix", [
+    {"TP": 1}, {"TP": -1, "FP": 0, "TN": 0, "FN": 0},
+    {"TP": 1.5, "FP": 0, "TN": 0, "FN": 0},
+])
+def test_metrics_invalid_counts(matrix):
+    """Bảng đếm thiếu khóa hoặc số đếm sai phải báo lỗi tiếng Việt."""
+    with pytest.raises(ValueError, match="khóa|số nguyên không âm"):
+        classification_metrics(matrix)
