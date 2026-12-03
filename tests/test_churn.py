@@ -4,7 +4,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.churn import DecisionTree, build_churn_dataset, default_cutoff, gini_impurity
+from src.churn import (
+    DecisionTree, RandomForest, bootstrap_indices, build_churn_dataset,
+    default_cutoff, gini_impurity, majority_vote,
+)
 from src.ml import classification_metrics, confusion_matrix
 
 
@@ -351,3 +354,183 @@ def test_tree_describe_wrong_names():
     tree = DecisionTree().fit([[1], [2]], [0, 1])
     with pytest.raises(ValueError, match="Số tên đặc trưng"):
         tree.describe_tree([])
+
+
+def test_majority_vote_hand_calculated():
+    """Ba cây cho lớp thắng 0,0,1 và phiếu lớp 1 lần lượt 1/3,1/3,1."""
+    predicted, probabilities = majority_vote([[0, 1, 1], [0, 0, 1], [1, 0, 1]], [0, 1])
+    np.testing.assert_array_equal(predicted, [0, 0, 1])
+    np.testing.assert_allclose(probabilities[:, 1], [1 / 3, 1 / 3, 1])
+    np.testing.assert_allclose(probabilities.sum(axis=1), [1, 1, 1])
+
+
+@pytest.mark.parametrize("classes", [[0, 1], [1, 0]])
+def test_majority_vote_tie_uses_smallest_label(classes):
+    """Hòa phiếu chọn 0 kể cả khi cột lớp được truyền theo thứ tự đảo ngược."""
+    predicted, probabilities = majority_vote([[0], [1]], classes)
+    np.testing.assert_array_equal(predicted, [0])
+    np.testing.assert_allclose(probabilities, [[0.5, 0.5]])
+
+
+def test_majority_vote_nonconsecutive_labels():
+    """Đếm theo nhãn 2,7 thay vì nhầm nhãn với chỉ số cột 0,1."""
+    predicted, probabilities = majority_vote([[7, 2], [7, 7], [2, 2]], [2, 7])
+    np.testing.assert_array_equal(predicted, [7, 2])
+    np.testing.assert_allclose(probabilities, [[1 / 3, 2 / 3], [2 / 3, 1 / 3]])
+
+
+def test_bootstrap_indices_reproducible():
+    """Bootstrap lấy đủ n mẫu có hoàn lại, đúng giới hạn và tái lập bằng seed."""
+    first = bootstrap_indices(10, np.random.default_rng(42))
+    repeated = bootstrap_indices(10, np.random.default_rng(42))
+    assert len(first) == 10 and ((first >= 0) & (first < 10)).all()
+    assert len(np.unique(first)) < 10
+    np.testing.assert_array_equal(first, repeated)
+    np.testing.assert_array_equal(bootstrap_indices(1, np.random.default_rng(42)), [0])
+
+
+def test_forest_without_bootstrap_matches_single_tree():
+    """Mọi cây cùng dữ liệu và mọi cột cho cùng phiếu, dù lá có thể không thuần."""
+    X, y = np.arange(1, 7).reshape(-1, 1), [0, 0, 1, 0, 1, 1]
+    forest = RandomForest(n_estimators=3, max_depth=1, bootstrap=False, max_features=None).fit(X, y)
+    single = DecisionTree(max_depth=1).fit(X, y)
+    np.testing.assert_array_equal(forest.predict(X), single.predict(X))
+    assert set(forest.predict_proba(X).ravel()).issubset({0, 1})
+    assert forest.oob_score_ is None
+    for indices in forest.estimators_samples_:
+        np.testing.assert_array_equal(indices, np.arange(len(X)))
+
+
+def test_forest_same_seed_and_importances():
+    """Cùng seed tái lập cả kế hoạch bootstrap, cây, phiếu và độ quan trọng."""
+    X = np.column_stack([np.arange(12), np.arange(12) % 3])
+    y = [0] * 6 + [1] * 6
+    first = RandomForest(n_estimators=15, seed=42).fit(X, y)
+    repeated = RandomForest(n_estimators=15, seed=42).fit(X, y)
+    np.testing.assert_array_equal(first.tree_seeds_, repeated.tree_seeds_)
+    for left, right in zip(first.estimators_samples_, repeated.estimators_samples_):
+        np.testing.assert_array_equal(left, right)
+    np.testing.assert_array_equal(first.predict(X), repeated.predict(X))
+    np.testing.assert_array_equal(first.predict_proba(X), repeated.predict_proba(X))
+    np.testing.assert_allclose(first.feature_importances_, repeated.feature_importances_)
+    assert first.feature_importances_.sum() == pytest.approx(1)
+    assert first.oob_score_ == repeated.oob_score_
+
+
+def test_forest_separated_eight_samples():
+    """15 cây nhận đúng tám khách tách biệt và OOB nằm trong 0 đến 1."""
+    X, y = np.arange(1, 9).reshape(-1, 1), np.array([0] * 4 + [1] * 4)
+    forest = RandomForest(n_estimators=15).fit(X, y)
+    np.testing.assert_array_equal(forest.predict(X), y)
+    assert forest.oob_score_ is not None and 0 <= forest.oob_score_ <= 1
+
+
+def test_forest_oob_matches_manual_votes():
+    """Đối chiếu từng khách: chỉ cây chưa lấy khách đó vào bootstrap được bỏ phiếu."""
+    X, y = np.arange(1, 9).reshape(-1, 1), np.array([0] * 4 + [1] * 4)
+    forest = RandomForest(n_estimators=5).fit(X, y)
+    correct = []
+    for sample in range(len(X)):
+        predictions = [tree.predict(X[[sample]])[0]
+                       for tree, indices in zip(forest.estimators_, forest.estimators_samples_)
+                       if sample not in indices]
+        assert forest.oob_counts_[sample] == len(predictions)
+        if predictions:
+            winner, probability = majority_vote(np.array(predictions).reshape(-1, 1), forest.classes_)
+            correct.append(winner[0] == y[sample])
+            np.testing.assert_allclose(forest.oob_decision_function_[sample], probability[0])
+    assert forest.oob_score_ == pytest.approx(np.mean(correct))
+
+
+def test_forest_single_class_and_no_oob_votes():
+    """Một khách luôn vào bootstrap: cây một lá, importance=0, không có điểm OOB."""
+    forest = RandomForest(n_estimators=3).fit([[2, 3]], [7])
+    assert all(tree.get_n_leaves() == 1 for tree in forest.estimators_)
+    np.testing.assert_array_equal(forest.classes_, [7])
+    np.testing.assert_array_equal(forest.predict([[9, 10]]), [7])
+    np.testing.assert_allclose(forest.predict_proba([[9, 10]]), [[1]])
+    np.testing.assert_array_equal(forest.feature_importances_, [0, 0])
+    assert forest.oob_score_ is None and forest.oob_counts_[0] == 0
+
+
+def test_forest_bootstrap_missing_classes_still_votes():
+    """Cây bootstrap thiếu một lớp vẫn bỏ phiếu theo nhãn đúng cột của toàn rừng."""
+    forest = RandomForest(n_estimators=25).fit([[0], [10]], [2, 7])
+    assert any(len(tree.classes_) == 1 for tree in forest.estimators_)
+    probabilities = forest.predict_proba([[0], [10]])
+    predictions = np.stack([tree.predict([[0], [10]]) for tree in forest.estimators_])
+    manual_labels, manual_probabilities = majority_vote(predictions, [2, 7])
+    np.testing.assert_allclose(probabilities, manual_probabilities)
+    np.testing.assert_array_equal(forest.predict([[0], [10]]), manual_labels)
+
+
+def test_forest_dataframe_string_classes():
+    """Rừng nhận bảng pandas và nhãn chữ như cây quyết định."""
+    X = pd.DataFrame({"r": [1, 2, 10, 11]})
+    y = pd.Series(["o_lai", "o_lai", "roi_bo", "roi_bo"])
+    forest = RandomForest(n_estimators=3, bootstrap=False).fit(X, y)
+    assert forest.predict(X).tolist() == y.tolist()
+
+
+@pytest.mark.parametrize("options,message", [
+    ({"n_estimators": 0}, "n_estimators.*1 đến 200"),
+    ({"n_estimators": 201}, "n_estimators.*1 đến 200"),
+    ({"max_depth": 0}, "max_depth.*1 đến 20"),
+    ({"max_depth": 21}, "max_depth.*1 đến 20"),
+    ({"max_depth": None}, "max_depth.*1 đến 20"),
+    ({"bootstrap": "yes"}, "bootstrap"),
+    ({"min_samples_leaf": 0}, "min_samples_leaf"),
+    ({"max_features": "bad"}, "max_features"),
+    ({"seed": -1}, "seed"),
+])
+def test_forest_invalid_parameters(options, message):
+    """Giới hạn cứng và cấu hình sai phải báo rõ phạm vi tiếng Việt."""
+    with pytest.raises(ValueError, match=message):
+        RandomForest(**options)
+
+
+@pytest.mark.parametrize("X,message", [
+    ([], "X rỗng"), ([[None], [1]], "giá trị thiếu"),
+    ([["bad"], ["bad"]], "số hợp lệ"), ([[1], [np.inf]], "vô hạn"),
+])
+def test_forest_invalid_data(X, message):
+    """Không huấn luyện rừng khi dữ liệu rỗng, thiếu hoặc không phải số."""
+    with pytest.raises(ValueError, match=message):
+        RandomForest(n_estimators=2).fit(X, [0, 1])
+
+
+def test_forest_label_length_and_feature_count_errors():
+    """Kiểm tra số nhãn và số đặc trưng trước khi huấn luyện các cây."""
+    with pytest.raises(ValueError, match="cùng số mẫu"):
+        RandomForest().fit([[1], [2]], [0])
+    with pytest.raises(ValueError, match="max_features"):
+        RandomForest(max_features=2).fit([[1], [2]], [0, 1])
+
+
+def test_forest_predict_errors():
+    """Dự đoán cần rừng đã học, đủ cột và dữ liệu hợp lệ."""
+    forest = RandomForest(n_estimators=2)
+    with pytest.raises(ValueError, match="gọi fit"):
+        forest.predict([[1]])
+    with pytest.raises(ValueError, match="gọi fit"):
+        forest.predict_proba([[1]])
+    forest.fit([[1], [2]], [0, 1])
+    with pytest.raises(ValueError, match="Số cột"):
+        forest.predict([[1, 2]])
+    with pytest.raises(ValueError, match="giá trị thiếu"):
+        forest.predict_proba([[np.nan]])
+
+
+@pytest.mark.parametrize("n", [0, -1])
+def test_bootstrap_invalid_size(n):
+    """Không thể lấy mẫu bootstrap từ tập không có khách."""
+    with pytest.raises(ValueError, match="Số mẫu bootstrap"):
+        bootstrap_indices(n, np.random.default_rng(42))
+
+
+def test_majority_vote_invalid_inputs():
+    """Không đếm phiếu rỗng hoặc nhãn không có trong danh sách lớp."""
+    with pytest.raises(ValueError, match="Ma trận phiếu"):
+        majority_vote([], [0, 1])
+    with pytest.raises(ValueError, match="không nằm"):
+        majority_vote([[2]], [0, 1])

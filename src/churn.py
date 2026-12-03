@@ -341,3 +341,156 @@ class DecisionTree:
         self._describe(node["left"], names, indent + 1, lines)
         lines.append(f"{prefix}Ngược lại ({name} > {threshold:g}):")
         self._describe(node["right"], names, indent + 1, lines)
+
+
+def bootstrap_indices(n, rng):
+    """Lấy n khách có hoàn lại: một khách có thể được chọn nhiều lần cho một cây."""
+    if isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)) or n < 1:
+        raise ValueError("Số mẫu bootstrap n phải là số nguyên lớn hơn hoặc bằng 1.")
+    if not isinstance(rng, np.random.Generator):
+        raise ValueError("rng phải là bộ sinh numpy.random.default_rng.")
+    return rng.integers(0, n, size=n)
+
+
+def majority_vote(pred_matrix, classes):
+    """Nhiều cây bỏ phiếu theo nhãn giúp giảm phụ thuộc một cây riêng lẻ.
+
+    Trả (nhãn thắng, tỉ lệ phiếu), cột tỉ lệ theo đúng thứ tự classes.
+    Hòa phiếu chọn nhãn nhỏ hơn, kể cả khi classes không được sắp xếp.
+    """
+    try:
+        predictions = np.asarray(pred_matrix)
+    except (TypeError, ValueError) as error:
+        raise ValueError("Ma trận phiếu phải có dạng số cây x số mẫu.") from error
+    if predictions.ndim != 2 or predictions.size == 0:
+        raise ValueError("Ma trận phiếu phải có dạng số cây x số mẫu và không rỗng.")
+    labels = _label_vector(classes, "Danh sách lớp")
+    flattened = _label_vector(predictions.reshape(-1), "Phiếu dự đoán")
+    if len(np.unique(labels)) != len(labels):
+        raise ValueError("Danh sách lớp không được trùng nhãn.")
+    if ((flattened.dtype.kind in "US") != (labels.dtype.kind in "US")
+            or not np.isin(predictions, labels).all()):
+        raise ValueError("Phiếu dự đoán có nhãn không nằm trong danh sách lớp.")
+    counts = np.column_stack([(predictions == label).sum(axis=0) for label in labels])
+    proportions = counts / len(predictions)
+    sorted_columns = np.argsort(labels, kind="stable")
+    winners = sorted_columns[np.argmax(counts[:, sorted_columns], axis=1)]
+    return labels[winners], proportions
+
+
+class RandomForest:
+    """Gom các DecisionTree bỏ phiếu để dự đoán ổn định hơn một cây riêng lẻ.
+
+    Bootstrap cho mỗi cây một mẫu khách khác nhau. Chỉ xét một phần đặc trưng
+    ở mỗi lần chia giúp các cây bớt giống nhau, nhờ đó phiếu ít phụ thuộc vào
+    cùng một câu hỏi. Số cây và độ sâu luôn bị giới hạn để kiểm soát thời gian.
+    """
+
+    def __init__(self, n_estimators=25, max_depth=5, min_samples_split=2,
+                 min_samples_leaf=1, max_features="sqrt", bootstrap=True, seed=42):
+        """Đặt số cây, giới hạn độ sâu và cách lấy mẫu để rừng không học không giới hạn."""
+        self.n_estimators = n_estimators
+        self.max_depth = max_depth
+        self.min_samples_split = min_samples_split
+        self.min_samples_leaf = min_samples_leaf
+        self.max_features = max_features
+        self.bootstrap = bootstrap
+        self.seed = seed
+        self.estimators_ = []
+        self._is_fitted = False
+        self._validate_parameters()
+
+    def _new_tree(self, seed):
+        """Dùng lại DecisionTree hiện có để mọi cây giữ đúng quy tắc chia Gini."""
+        return DecisionTree(
+            max_depth=self.max_depth, min_samples_split=self.min_samples_split,
+            min_samples_leaf=self.min_samples_leaf, max_features=self.max_features,
+            seed=seed,
+        )
+
+    def _validate_parameters(self, n_features=None):
+        """Chặn cấu hình quá lớn và dùng kiểm tra tham số của DecisionTree."""
+        for name, value, maximum in (
+            ("n_estimators", self.n_estimators, 200), ("max_depth", self.max_depth, 20),
+        ):
+            if (isinstance(value, (bool, np.bool_))
+                    or not isinstance(value, (int, np.integer)) or not 1 <= value <= maximum):
+                raise ValueError(f"{name} phải là số nguyên từ 1 đến {maximum}; không chấp nhận None.")
+        if not isinstance(self.bootstrap, (bool, np.bool_)):
+            raise ValueError("bootstrap phải là True hoặc False.")
+        self._new_tree(self.seed)._validate_parameters(n_features)
+
+    def fit(self, X, y):
+        """Học rừng trên train và chấm OOB bằng cây chưa từng thấy từng khách đó."""
+        self._is_fitted = False
+        self.estimators_ = []
+        self.oob_score_ = None
+        values = _tree_features(X)
+        if isinstance(y, (pd.Series, pd.Index)):
+            y = y.tolist()
+        labels = _label_vector(y, "Nhãn huấn luyện")
+        if len(values) != len(labels):
+            raise ValueError("X và y phải có cùng số mẫu.")
+        self.n_features_in_ = values.shape[1]
+        self._validate_parameters(self.n_features_in_)
+        self.classes_ = np.unique(labels)
+        rng = np.random.default_rng(self.seed)
+        # Sinh toàn bộ kế hoạch ngẫu nhiên trước khi huấn luyện bất kỳ cây nào.
+        self.tree_seeds_ = rng.integers(0, np.iinfo(np.int32).max, size=self.n_estimators)
+        self.estimators_samples_ = [
+            bootstrap_indices(len(values), rng) if self.bootstrap else np.arange(len(values))
+            for _ in range(self.n_estimators)
+        ]
+        for tree_seed, indices in zip(self.tree_seeds_, self.estimators_samples_):
+            tree = self._new_tree(int(tree_seed)).fit(values[indices], labels[indices])
+            self.estimators_.append(tree)
+        self.feature_importances_ = np.mean(
+            [tree.feature_importances_ for tree in self.estimators_], axis=0
+        )
+        total = self.feature_importances_.sum()
+        if total > 0:
+            self.feature_importances_ /= total
+        self.oob_counts_ = np.zeros(len(values), dtype=int)
+        self.oob_decision_function_ = np.full((len(values), len(self.classes_)), np.nan)
+        if self.bootstrap:
+            self._compute_oob(values, labels)
+        self._is_fitted = True
+        return self
+
+    def _compute_oob(self, X, y):
+        """Chỉ cây không lấy khách vào bootstrap mới được bỏ phiếu đánh giá khách đó."""
+        votes = np.zeros((len(X), len(self.classes_)), dtype=int)
+        for tree, sampled in zip(self.estimators_, self.estimators_samples_):
+            absent = np.ones(len(X), dtype=bool)
+            absent[sampled] = False
+            indices = np.flatnonzero(absent)
+            if not len(indices):
+                continue
+            predictions = tree.predict(X[indices])
+            for column, label in enumerate(self.classes_):
+                votes[indices, column] += predictions == label
+        self.oob_counts_ = votes.sum(axis=1)
+        covered = self.oob_counts_ > 0
+        if covered.any():
+            self.oob_decision_function_[covered] = votes[covered] / self.oob_counts_[covered, None]
+            predictions = self.classes_[np.argmax(votes[covered], axis=1)]
+            self.oob_score_ = float(np.mean(predictions == y[covered]))
+
+    def _check_fitted(self):
+        """Không cho dự đoán trước khi các cây đã được huấn luyện đầy đủ."""
+        if not self._is_fitted:
+            raise ValueError("Cần gọi fit trước khi dùng RandomForest để dự đoán.")
+
+    def predict_proba(self, X):
+        """Trả tỉ lệ phiếu của từng lớp theo classes_, không lấy trung bình xác suất lá."""
+        self._check_fitted()
+        values = _tree_features(X)
+        if values.shape[1] != self.n_features_in_:
+            raise ValueError("Số cột của X khi dự đoán phải bằng số đặc trưng lúc huấn luyện.")
+        predictions = np.stack([tree.predict(values) for tree in self.estimators_])
+        return majority_vote(predictions, self.classes_)[1]
+
+    def predict(self, X):
+        """Lớp nhiều phiếu nhất thắng; classes_ tăng dần nên hòa chọn nhãn nhỏ hơn."""
+        self._check_fitted()
+        return self.classes_[np.argmax(self.predict_proba(X), axis=1)]
