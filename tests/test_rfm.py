@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.rfm import calculate_rfm, kmeans
+from src.rfm import calculate_rfm, choose_k, kmeans, silhouette_samples, silhouette_score
 
 
 @pytest.fixture
@@ -224,3 +224,119 @@ def test_kmeans_invalid_options(options, message):
     """Tham số sai không được âm thầm làm thay đổi cách gom nhóm khách."""
     with pytest.raises(ValueError, match=message):
         kmeans([[0], [1]], 2, **options)
+
+
+def test_silhouette_hand_calculated():
+    """a=1; b lần lượt 10.5,9.5,9.5,10.5, trung bình s xấp xỉ 0.8997."""
+    data = np.array([[0], [1], [10], [11]])
+    labels = np.array([0, 0, 1, 1])
+    original = data.copy()
+    actual = silhouette_samples(data, labels)
+    expected = [19 / 21, 17 / 19, 17 / 19, 19 / 21]
+    np.testing.assert_allclose(actual, expected)
+    np.testing.assert_allclose(actual, [0.9048, 0.8947, 0.8947, 0.9048], atol=0.00005)
+    assert silhouette_score(data, labels) == pytest.approx(np.mean(expected))
+    assert round(silhouette_score(data, labels), 4) == 0.8997
+    np.testing.assert_array_equal(data, original)
+
+
+def test_silhouette_singleton_cluster():
+    """Khách duy nhất trong nhóm có s=0; hai khách còn lại vẫn tính bình thường."""
+    with np.errstate(divide="raise", invalid="raise"):
+        scores = silhouette_samples([[0], [1], [10]], [0, 0, 1])
+    np.testing.assert_allclose(scores, [0.9, 8 / 9, 0])
+
+
+def test_silhouette_zero_distances():
+    """Hai nhóm tọa độ trùng nhau có a=b=0 nên nhận điểm 0, không chia 0."""
+    with np.errstate(divide="raise", invalid="raise"):
+        np.testing.assert_array_equal(silhouette_samples([[0]] * 4, [0, 0, 1, 1]), [0] * 4)
+        assert silhouette_score([[0]] * 4, [0, 0, 1, 1]) == 0
+
+
+@pytest.mark.parametrize("function", [silhouette_samples, silhouette_score])
+def test_silhouette_one_cluster(function):
+    """Không thể tính b khi mọi khách đều ở cùng một nhóm."""
+    with pytest.raises(ValueError, match="chỉ có một cụm"):
+        function([[0], [1], [2]], [0, 0, 0])
+
+
+@pytest.mark.parametrize("function", [silhouette_samples, silhouette_score])
+def test_silhouette_label_length_mismatch(function):
+    """Nhãn và khách phải có cùng số mẫu để ghép đúng nhóm."""
+    with pytest.raises(ValueError, match="cùng độ dài"):
+        function([[0], [1], [10]], [0, 1])
+
+
+def test_silhouette_all_singletons():
+    """Số nhóm bằng số khách không phải một phép phân cụm hợp lệ để đánh giá."""
+    with pytest.raises(ValueError, match="nhỏ hơn số điểm"):
+        silhouette_samples([[0], [1], [10]], [0, 1, 2])
+
+
+def test_silhouette_nonconsecutive_string_labels():
+    """Tên cụm không bắt buộc là số 0,1 liên tiếp."""
+    actual = silhouette_samples([0, 1, 10, 11], ["A", "A", "B", "B"])
+    np.testing.assert_allclose(actual, [19 / 21, 17 / 19, 17 / 19, 19 / 21])
+
+
+def test_silhouette_negative_score():
+    """Khách gán xa nhóm của mình hơn nhóm khác có silhouette âm."""
+    scores = silhouette_samples([0, 10, 1, 11], [0, 0, 1, 1])
+    assert (scores < 0).all()
+
+
+def test_silhouette_sampling_is_reproducible_and_matches_selected_subset():
+    """Giới hạn 12/60 khách; seed chọn đúng mẫu tính tay bằng lời gọi không lấy mẫu."""
+    data = np.concatenate([np.arange(30), np.arange(30) * 2 + 100]).reshape(-1, 1)
+    labels = np.repeat([0, 1], 30)
+    selected = np.random.default_rng(42).choice(60, size=12, replace=False)
+    first = silhouette_score(data, labels, max_samples=12, seed=42)
+    repeated = silhouette_score(data, labels, max_samples=12, seed=42)
+    different = silhouette_score(data, labels, max_samples=12, seed=43)
+    expected = silhouette_samples(data[selected], labels[selected]).mean()
+    assert first == repeated
+    assert first == pytest.approx(expected)
+    assert first != different
+
+
+def test_silhouette_small_data_uses_all_samples():
+    """Khi chưa vượt giới hạn thì seed không thay đổi điểm trung bình."""
+    data, labels = [0, 1, 10, 11], [0, 0, 1, 1]
+    assert silhouette_score(data, labels, seed=42) == silhouette_score(data, labels, seed=43)
+
+
+def test_choose_k_two_separated_groups():
+    """Hai nhóm rất xa nhau phải được chọn là k=2 thay vì chia nhỏ thêm."""
+    data = [[0], [0.1], [0.2], [0.3], [10], [10.1], [10.2], [10.3]]
+    table, best = choose_k(data, seed=42)
+    assert table.columns.tolist() == ["k", "silhouette", "inertia"]
+    assert table["k"].tolist() == [2, 3, 4, 5, 6]
+    assert best == 2
+    assert table.loc[table["k"] == best, "silhouette"].iloc[0] == table["silhouette"].max()
+    assert table["silhouette"].between(-1, 1).all()
+    assert (table["inertia"] >= 0).all()
+
+
+@pytest.mark.parametrize("k_min,k_max", [(1, 3), (2, 4), (3, 2)])
+def test_choose_k_invalid_range(k_min, k_max):
+    """Không được thử k lớn hơn số điểm trừ một hoặc khoảng k bị đảo ngược."""
+    with pytest.raises(ValueError, match="Khoảng k"):
+        choose_k([[0], [1], [10], [11]], k_min=k_min, k_max=k_max)
+
+
+def test_choose_k_identical_points():
+    """Nếu mọi điểm trùng nhau thì không giả vờ chọn được số cụm tốt nhất."""
+    with pytest.raises(ValueError, match="Không có k nào"):
+        choose_k([[1]] * 8)
+
+
+@pytest.mark.parametrize("options,message", [
+    ({"max_samples": 2}, "max_samples"),
+    ({"max_samples": 3.5}, "max_samples"),
+    ({"seed": -1}, "Seed"),
+])
+def test_silhouette_invalid_sampling_options(options, message):
+    """Giới hạn lấy mẫu và seed phải hợp lệ trước khi cấp phát khoảng cách."""
+    with pytest.raises(ValueError, match=message):
+        silhouette_score([0, 1, 10, 11], [0, 0, 1, 1], **options)

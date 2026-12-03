@@ -156,3 +156,131 @@ def kmeans(
         if best is None or inertia < best[2]:
             best = (labels.copy(), centroids.copy(), inertia, iteration)
     return best
+
+
+def _silhouette_labels(labels, n_points):
+    """Kiểm tra nhóm khách trước khi so sánh khoảng cách trong và ngoài nhóm."""
+    try:
+        array = np.asarray(labels)
+    except (TypeError, ValueError) as error:
+        raise ValueError("Nhãn cụm phải là mảng một chiều hợp lệ.") from error
+    if array.ndim != 1 or len(array) != n_points:
+        raise ValueError("Nhãn cụm phải là mảng một chiều có cùng độ dài với dữ liệu.")
+    if array.dtype.kind not in "biufUS":
+        raise ValueError("Nhãn cụm phải là số hoặc chuỗi, không chứa giá trị thiếu.")
+    if array.dtype.kind in "iuf" and not np.isfinite(array).all():
+        raise ValueError("Nhãn cụm không được chứa NaN hoặc vô hạn.")
+    if array.dtype.kind in "US" and (np.char.strip(array.astype(str)) == "").any():
+        raise ValueError("Nhãn cụm không được rỗng.")
+    _, inverse, counts = np.unique(array, return_inverse=True, return_counts=True)
+    if len(counts) < 2:
+        raise ValueError("Silhouette cần ít nhất hai cụm; dữ liệu hiện chỉ có một cụm.")
+    if len(counts) >= n_points:
+        raise ValueError("Số cụm phải nhỏ hơn số điểm để tính silhouette.")
+    return array, inverse, counts
+
+
+def _silhouette_options(max_samples, seed):
+    """Giới hạn số khách đánh giá để tránh cấp phát ma trận khoảng cách quá lớn."""
+    if (isinstance(max_samples, (bool, np.bool_))
+            or not isinstance(max_samples, (int, np.integer)) or max_samples < 3):
+        raise ValueError("max_samples phải là số nguyên lớn hơn hoặc bằng 3.")
+    if (isinstance(seed, (bool, np.bool_))
+            or not isinstance(seed, (int, np.integer)) or seed < 0):
+        raise ValueError("Seed phải là số nguyên không âm.")
+
+
+def _pairwise_distances(values):
+    """Tính Euclid bằng tích ma trận, tránh mảng trung gian số điểm x số điểm x số cột."""
+    with np.errstate(over="ignore", invalid="ignore"):
+        centered = values - values[0]
+        norms = np.sum(centered * centered, axis=1)
+        distances = centered @ centered.T
+        distances *= -2
+        distances += norms[:, None]
+        distances += norms[None, :]
+        np.maximum(distances, 0, out=distances)
+        np.sqrt(distances, out=distances)
+    if not np.isfinite(distances).all():
+        raise ValueError("Dữ liệu quá lớn để tính khoảng cách; hãy chuẩn hóa trước.")
+    np.fill_diagonal(distances, 0)
+    return distances
+
+
+def silhouette_samples(data, labels):
+    """Chấm từng khách: a là khoảng cách trung bình tới khách khác cùng nhóm;
+    b là trung bình tới nhóm khác gần nhất; s=(b-a)/max(a,b).
+
+    Gần 1: khách hợp nhóm; gần 0: ở ranh giới; âm: có thể hợp nhóm khác hơn.
+    Nhóm chỉ một khách hoặc max(a,b)=0 nhận điểm 0. Hàm này tính đủ mọi điểm;
+    dùng silhouette_score với max_samples khi có nhiều khách.
+    """
+    values = _kmeans_array(data, "Dữ liệu")
+    _, inverse, counts = _silhouette_labels(labels, len(values))
+    distances = _pairwise_distances(values)
+    # Chỉ lặp theo cụm; mọi khoảng cách và tổng theo điểm đều tính bằng NumPy.
+    sums = np.column_stack([
+        distances[:, inverse == cluster].sum(axis=1) for cluster in range(len(counts))
+    ])
+    own_counts = counts[inverse]
+    a = np.divide(
+        sums[np.arange(len(values)), inverse], own_counts - 1,
+        out=np.zeros(len(values)), where=own_counts > 1,
+    )
+    means = sums / counts
+    means[np.arange(len(values)), inverse] = np.inf
+    b = means.min(axis=1)
+    denominator = np.maximum(a, b)
+    scores = np.divide(b - a, denominator, out=np.zeros(len(values)), where=denominator > 0)
+    scores[own_counts == 1] = 0
+    return np.clip(scores, -1, 1)
+
+
+def silhouette_score(data, labels, *, max_samples=3000, seed=42):
+    """Lấy trung bình điểm khách; điểm cao hơn cho thấy các nhóm tách biệt hơn.
+
+    Nếu quá max_samples khách, lấy ngẫu nhiên không hoàn lại trước khi tạo
+    ma trận khoảng cách và tính điểm trong mẫu đó: đây là ước lượng.
+    Cùng seed dùng cùng mẫu. Nếu mẫu không còn đủ 2 đến n-1 cụm, báo lỗi
+    để người dùng tăng max_samples, không tự cho điểm 0 gây hiểu nhầm.
+    """
+    values = _kmeans_array(data, "Dữ liệu")
+    labels, _, _ = _silhouette_labels(labels, len(values))
+    _silhouette_options(max_samples, seed)
+    if len(values) > max_samples:
+        indices = np.random.default_rng(seed).choice(len(values), size=max_samples, replace=False)
+        values, labels = values[indices], labels[indices]
+        try:
+            _silhouette_labels(labels, len(values))
+        except ValueError as error:
+            raise ValueError("Mẫu ngẫu nhiên không đủ số cụm hợp lệ; hãy tăng max_samples.") from error
+    return float(silhouette_samples(values, labels).mean())
+
+
+def choose_k(data, k_min=2, k_max=6, *, seed=42, max_samples=3000):
+    """Thử số nhóm khách trên RFM đã chuẩn hóa, chọn silhouette trung bình cao nhất.
+
+    Khoảng k gồm cả hai đầu. Trả (bảng k/silhouette/inertia, k tốt nhất).
+    Mỗi k dùng kmeans mặc định 10 lần khởi tạo. Hòa điểm chọn k nhỏ hơn.
+    Nếu dữ liệu trùng khiến chỉ còn một cụm, silhouette của dòng đó là NaN;
+    nếu tất cả k đều không đánh giá được thì báo lỗi.
+    """
+    values = _kmeans_array(data, "Dữ liệu")
+    for name, value in (("k_min", k_min), ("k_max", k_max)):
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+            raise ValueError(f"{name} phải là số nguyên.")
+    if not 2 <= k_min <= k_max <= len(values) - 1:
+        raise ValueError("Khoảng k phải từ 2 đến số điểm trừ một, và k_min không lớn hơn k_max.")
+    _silhouette_options(max_samples, seed)
+    rows = []
+    for k in range(k_min, k_max + 1):
+        labels, _, inertia, _ = kmeans(values, k, seed=seed)
+        n_clusters = len(np.unique(labels))
+        score = (silhouette_score(values, labels, max_samples=max_samples, seed=seed)
+                 if 2 <= n_clusters < len(values) else np.nan)
+        rows.append({"k": k, "silhouette": score, "inertia": inertia})
+    table = pd.DataFrame(rows)
+    if table["silhouette"].isna().all():
+        raise ValueError("Không có k nào tạo được đủ cụm hợp lệ để tính silhouette.")
+    best_k = int(table.loc[table["silhouette"].idxmax(), "k"])
+    return table, best_k
