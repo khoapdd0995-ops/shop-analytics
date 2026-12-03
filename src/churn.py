@@ -3,7 +3,7 @@
 import numpy as np
 import pandas as pd
 
-from src.ml import _label_vector
+from src.ml import _label_vector, fit_zscore, transform_zscore
 
 
 def _validate_horizon(horizon_days):
@@ -492,5 +492,129 @@ class RandomForest:
 
     def predict(self, X):
         """Lớp nhiều phiếu nhất thắng; classes_ tăng dần nên hòa chọn nhãn nhỏ hơn."""
+        self._check_fitted()
+        return self.classes_[np.argmax(self.predict_proba(X), axis=1)]
+
+
+class KNNClassifier:
+    """Dự đoán khách mới dựa trên những khách cũ giống họ nhất.
+
+    KNN đo khoảng cách nên phải chuẩn hóa để chi tiêu lớn không lấn số đơn.
+    Chỉ học tham số chuẩn hóa từ train; không tính lại trên khách cần dự đoán.
+    Khoảng cách được xử lý theo khối, không lặp Python trên từng cặp khách.
+    """
+
+    def __init__(self, k=5, weights="uniform", standardize=True, chunk_size=500):
+        """Đặt số khách láng giềng, cách bỏ phiếu và giới hạn khối khoảng cách."""
+        self.k = k
+        self.weights = weights
+        self.standardize = standardize
+        self.chunk_size = chunk_size
+        self._is_fitted = False
+        self._validate_parameters()
+
+    def _validate_parameters(self):
+        """Chặn cấu hình sai trước khi chọn khách láng giềng để bỏ phiếu."""
+        self._validate_neighbor_count(self.k, name="k")
+        if not isinstance(self.weights, str) or self.weights not in ("uniform", "distance"):
+            raise ValueError("weights phải là 'uniform' hoặc 'distance'.")
+        if not isinstance(self.standardize, (bool, np.bool_)):
+            raise ValueError("standardize phải là True hoặc False.")
+        if (isinstance(self.chunk_size, (bool, np.bool_))
+                or not isinstance(self.chunk_size, (int, np.integer)) or self.chunk_size < 1):
+            raise ValueError("chunk_size phải là số nguyên lớn hơn hoặc bằng 1.")
+
+    def _validate_neighbor_count(self, count, n_train=None, name="n_neighbors"):
+        """Số láng giềng phải dương và không nhiều hơn số khách train."""
+        if (isinstance(count, (bool, np.bool_))
+                or not isinstance(count, (int, np.integer)) or count < 1):
+            raise ValueError(f"{name} phải là số nguyên lớn hơn hoặc bằng 1.")
+        if n_train is not None and count > n_train:
+            raise ValueError(f"{name} không được lớn hơn số mẫu train ({n_train}).")
+
+    def fit(self, X, y):
+        """Lưu khách train và tham số z-score của train, không học từ tập test."""
+        self._is_fitted = False
+        self._validate_parameters()
+        values = _tree_features(X)
+        if isinstance(y, (pd.Series, pd.Index)):
+            y = y.tolist()
+        labels = _label_vector(y, "Nhãn huấn luyện")
+        if len(values) != len(labels):
+            raise ValueError("X và y phải có cùng số mẫu.")
+        self._validate_neighbor_count(self.k, len(values), name="k")
+        self.n_features_in_ = values.shape[1]
+        self.classes_, self._encoded_labels = np.unique(labels, return_inverse=True)
+        self.y_train_ = labels.copy()
+        self.standardize_ = bool(self.standardize)
+        self.mean_, self.std_ = None, None
+        if self.standardize_:
+            self.mean_, self.std_ = fit_zscore(values)
+            self.X_train_ = transform_zscore(values, self.mean_, self.std_)
+        else:
+            self.X_train_ = values.copy()
+        self._is_fitted = True
+        return self
+
+    def _check_fitted(self):
+        """Không tìm láng giềng khi chưa lưu dữ liệu khách train."""
+        if not self._is_fitted:
+            raise ValueError("Cần gọi fit trước khi dùng KNN để dự đoán hoặc tìm láng giềng.")
+
+    def _squared_distance_block(self, block):
+        """Vector hóa theo cặp khách, cộng theo cột để tránh mảng khối x train x cột."""
+        squared = np.zeros((len(block), len(self.X_train_)), dtype=float)
+        with np.errstate(over="ignore", invalid="ignore"):
+            for feature in range(self.n_features_in_):
+                difference = block[:, feature, None] - self.X_train_[None, :, feature]
+                squared += difference * difference
+        if not np.isfinite(squared).all():
+            raise ValueError("Giá trị quá lớn để tính khoảng cách; hãy chuẩn hóa dữ liệu.")
+        return squared
+
+    def kneighbors(self, X, n_neighbors=None):
+        """Trả khoảng cách và chỉ số train gần đến xa; hòa ưu tiên chỉ số train nhỏ."""
+        self._check_fitted()
+        count = self.k if n_neighbors is None else n_neighbors
+        self._validate_neighbor_count(count, len(self.X_train_))
+        values = _tree_features(X)
+        if values.shape[1] != self.n_features_in_:
+            raise ValueError("Số cột của X khi dự đoán phải bằng số đặc trưng lúc huấn luyện.")
+        if self.standardize_:
+            values = transform_zscore(values, self.mean_, self.std_)
+        distances = np.empty((len(values), count), dtype=float)
+        indices = np.empty((len(values), count), dtype=int)
+        for start in range(0, len(values), self.chunk_size):
+            stop = min(start + self.chunk_size, len(values))
+            squared = self._squared_distance_block(values[start:stop])
+            nearest = np.argsort(squared, axis=1, kind="stable")[:, :count]
+            indices[start:stop] = nearest
+            distances[start:stop] = np.sqrt(np.take_along_axis(squared, nearest, axis=1))
+        return distances, indices
+
+    def predict_proba(self, X):
+        """Tỉ lệ phiếu từng lớp theo classes_; láng giềng trùng điểm được ưu tiên tuyệt đối."""
+        distances, indices = self.kneighbors(X)
+        if self.weights == "uniform":
+            weights = np.ones_like(distances)
+        else:
+            zero = distances == 0
+            has_zero = zero.any(axis=1, keepdims=True)
+            # Phiếu tỉ lệ 1/d; chia chung cho 1/d_min để tránh tràn số khi d rất nhỏ.
+            # Nhân cùng hệ số trong một hàng không đổi tỉ lệ phiếu sau chuẩn hóa.
+            weights = np.divide(
+                distances.min(axis=1, keepdims=True), distances,
+                out=np.zeros_like(distances), where=distances > 0,
+            )
+            weights = np.where(has_zero, zero.astype(float), weights)
+        neighbor_labels = self._encoded_labels[indices]
+        votes = np.column_stack([
+            np.sum(weights * (neighbor_labels == column), axis=1)
+            for column in range(len(self.classes_))
+        ])
+        return votes / votes.sum(axis=1, keepdims=True)
+
+    def predict(self, X):
+        """Chọn lớp nhiều phiếu nhất; hòa thì nhãn nhỏ hơn nhờ classes_ tăng dần."""
         self._check_fitted()
         return self.classes_[np.argmax(self.predict_proba(X), axis=1)]

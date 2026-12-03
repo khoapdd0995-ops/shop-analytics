@@ -5,10 +5,10 @@ import pandas as pd
 import pytest
 
 from src.churn import (
-    DecisionTree, RandomForest, bootstrap_indices, build_churn_dataset,
+    DecisionTree, KNNClassifier, RandomForest, bootstrap_indices, build_churn_dataset,
     default_cutoff, gini_impurity, majority_vote,
 )
-from src.ml import classification_metrics, confusion_matrix
+from src.ml import classification_metrics, confusion_matrix, fit_zscore, transform_zscore
 
 
 @pytest.fixture
@@ -534,3 +534,183 @@ def test_majority_vote_invalid_inputs():
         majority_vote([], [0, 1])
     with pytest.raises(ValueError, match="không nằm"):
         majority_vote([[2]], [0, 1])
+
+
+def test_knn_uniform_hand_calculated_and_stable_neighbors():
+    """Tại 6: chỉ số 2,3,1 cách 4,4,5; hòa khoảng cách giữ thứ tự train."""
+    model = KNNClassifier(k=3, standardize=False).fit(
+        [[0], [1], [2], [10], [11], [12]], [0, 0, 0, 1, 1, 1]
+    )
+    np.testing.assert_array_equal(model.predict([[1.5], [9], [6]]), [0, 1, 0])
+    np.testing.assert_allclose(model.predict_proba([[1.5], [9], [6]]), [[1, 0], [0, 1], [2 / 3, 1 / 3]])
+    distances, indices = model.kneighbors([[6]])
+    np.testing.assert_array_equal(indices, [[2, 3, 1]])
+    np.testing.assert_allclose(distances, [[4, 4, 5]])
+
+
+def test_knn_tied_vote():
+    """Hai khách bỏ phiếu khác nhau thì chọn nhãn 0 nhỏ hơn."""
+    model = KNNClassifier(k=2, standardize=False).fit([[0], [2]], [0, 1])
+    np.testing.assert_array_equal(model.predict([[1]]), [0])
+    np.testing.assert_allclose(model.predict_proba([[1]]), [[0.5, 0.5]])
+
+
+def test_knn_distance_weights_hand_calculated():
+    """Khoảng cách 1,3,4: phiếu 1,1/3,1/4 cho xác suất 12/19 và 7/19."""
+    X, y = [[0], [4], [5]], [0, 1, 1]
+    uniform = KNNClassifier(k=3, standardize=False).fit(X, y)
+    weighted = KNNClassifier(k=3, weights="distance", standardize=False).fit(X, y)
+    np.testing.assert_array_equal(uniform.predict([[1]]), [1])
+    np.testing.assert_allclose(uniform.predict_proba([[1]]), [[1 / 3, 2 / 3]])
+    np.testing.assert_array_equal(weighted.predict([[1]]), [0])
+    np.testing.assert_allclose(weighted.predict_proba([[1]]), [[12 / 19, 7 / 19]])
+
+
+def test_knn_exact_zero_distance():
+    """Khách trùng điểm chỉ nhận phiếu từ điểm cách 0, không chia cho 0."""
+    model = KNNClassifier(k=2, weights="distance", standardize=False).fit([[0], [5]], [0, 1])
+    with np.errstate(divide="raise", invalid="raise"):
+        np.testing.assert_allclose(model.predict_proba([[0]]), [[1, 0]])
+        np.testing.assert_array_equal(model.predict([[0]]), [0])
+
+
+def test_knn_multiple_zero_distance_neighbors():
+    """Nhiều điểm trùng khác nhãn mỗi người một phiếu, bỏ qua điểm không trùng."""
+    model = KNNClassifier(k=3, weights="distance", standardize=False).fit([[0], [0], [5]], [2, 0, 2])
+    np.testing.assert_allclose(model.predict_proba([[0]]), [[0.5, 0.5]])
+    np.testing.assert_array_equal(model.predict([[0]]), [0])
+
+
+def test_knn_standardization_changes_neighbor():
+    """Đưa hai cột về cùng thang đo làm khách gần nhất đổi từ lớp 0 sang lớp 1."""
+    X, y, query = [[0, 0], [10, 1]], [0, 1], [[4, 1]]
+    raw = KNNClassifier(k=1, standardize=False).fit(X, y)
+    scaled = KNNClassifier(k=1, standardize=True).fit(X, y)
+    np.testing.assert_array_equal(raw.predict(query), [0])
+    np.testing.assert_array_equal(scaled.predict(query), [1])
+
+
+def test_knn_reuses_train_scaler_and_prediction_batch_independence():
+    """Chuẩn hóa nội bộ bằng chuẩn hóa train thủ công, không học lại từ lô dự đoán."""
+    X = np.array([[0, 5], [1, 5], [3, 5], [10, 5], [12, 5]], dtype=float)
+    y = [0, 0, 0, 2, 2]
+    query = np.array([[2, 99], [11, -10]], dtype=float)
+    original = X.copy()
+    mean, std = fit_zscore(X)
+    internal = KNNClassifier(k=3, weights="distance").fit(X, y)
+    manual = KNNClassifier(k=3, weights="distance", standardize=False).fit(transform_zscore(X, mean, std), y)
+    np.testing.assert_allclose(internal.predict_proba(query), manual.predict_proba(transform_zscore(query, mean, std)))
+    np.testing.assert_array_equal(internal.mean_, mean)
+    np.testing.assert_array_equal(internal.std_, std)
+    alone = internal.predict_proba(query[:1])
+    batch = internal.predict_proba(np.vstack([query, [[10000, 99999]]]))
+    np.testing.assert_array_equal(alone[0], batch[0])
+    np.testing.assert_array_equal(X, original)
+    np.testing.assert_array_equal(internal.mean_, mean)
+
+
+@pytest.mark.parametrize("weights", ["uniform", "distance"])
+def test_knn_chunks_match_exactly(weights):
+    """Khối 1 và khối 500 cho cùng khoảng cách, chỉ số, nhãn và xác suất."""
+    rng = np.random.default_rng(42)
+    X, query = rng.normal(size=(31, 4)), rng.normal(size=(17, 4))
+    y = rng.integers(0, 3, size=31)
+    small = KNNClassifier(k=5, weights=weights, chunk_size=1).fit(X, y)
+    large = KNNClassifier(k=5, weights=weights, chunk_size=500).fit(X, y)
+    for left, right in zip(small.kneighbors(query), large.kneighbors(query)):
+        np.testing.assert_array_equal(left, right)
+    np.testing.assert_array_equal(small.predict_proba(query), large.predict_proba(query))
+    np.testing.assert_array_equal(small.predict(query), large.predict(query))
+
+
+def test_knn_nonconsecutive_labels():
+    """Nhãn 0 và 2 không được biến thành nhãn 1 khi đếm phiếu."""
+    model = KNNClassifier(k=1, standardize=False).fit([[0], [10]], [2, 0])
+    np.testing.assert_array_equal(model.classes_, [0, 2])
+    np.testing.assert_array_equal(model.predict([[0], [10]]), [2, 0])
+    np.testing.assert_allclose(model.predict_proba([[0], [10]]), [[0, 1], [1, 0]])
+
+
+def test_knn_k_one_training_and_all_neighbors():
+    """k=1 nhận lại đúng khách train; k=n vẫn hợp lệ, k=n+1 phải báo lỗi."""
+    X, y = [[0], [2], [5], [10]], [0, 2, 0, 2]
+    np.testing.assert_array_equal(KNNClassifier(k=1).fit(X, y).predict(X), y)
+    model = KNNClassifier(k=4).fit(X, y)
+    np.testing.assert_allclose(model.predict_proba([[3]]), [[0.5, 0.5]])
+    with pytest.raises(ValueError, match="k.*số mẫu train"):
+        KNNClassifier(k=5).fit(X, y)
+
+
+def test_knn_override_neighbor_count():
+    """kneighbors có thể trả số láng giềng khác k mà không thay tham số mô hình."""
+    model = KNNClassifier(k=1, standardize=False).fit([[0], [2], [5]], [0, 0, 1])
+    distances, indices = model.kneighbors([[1]], n_neighbors=3)
+    np.testing.assert_allclose(distances, [[1, 1, 4]])
+    np.testing.assert_array_equal(indices, [[0, 1, 2]])
+    assert model.k == 1
+    with pytest.raises(ValueError, match="n_neighbors.*số mẫu train"):
+        model.kneighbors([[1]], n_neighbors=4)
+
+
+@pytest.mark.parametrize("options,message", [
+    ({"k": 0}, "k"), ({"k": -1}, "k"), ({"k": 1.5}, "k"), ({"k": True}, "k"),
+    ({"weights": "bad"}, "weights"), ({"chunk_size": 0}, "chunk_size"),
+    ({"chunk_size": 1.5}, "chunk_size"), ({"standardize": "yes"}, "standardize"),
+])
+def test_knn_invalid_parameters(options, message):
+    """Tham số sai phải có thông báo tiếng Việt trước khi tìm láng giềng."""
+    with pytest.raises(ValueError, match=message):
+        KNNClassifier(**options)
+
+
+@pytest.mark.parametrize("X,message", [
+    ([], "X rỗng"), (np.empty((2, 0)), "X rỗng"),
+    ([[None], [1]], "giá trị thiếu"), ([[np.nan], [1]], "giá trị thiếu"),
+    ([[np.inf], [1]], "vô hạn"), ([["bad"], [1]], "số hợp lệ"),
+    ([1, 2], "hai chiều"),
+])
+def test_knn_invalid_features(X, message):
+    """X cần có số hữu hạn và đủ hai chiều để mỗi hàng là một khách."""
+    with pytest.raises(ValueError, match=message):
+        KNNClassifier(k=1).fit(X, [0, 1])
+
+
+def test_knn_label_length_error():
+    """Không được ghép nhầm nhãn khi số khách và số nhãn khác nhau."""
+    with pytest.raises(ValueError, match="cùng số mẫu"):
+        KNNClassifier(k=1).fit([[1], [2]], [0])
+
+
+def test_knn_before_fit_and_prediction_errors():
+    """Dự đoán cần mô hình đã học, đúng số cột và giá trị hợp lệ."""
+    model = KNNClassifier(k=1)
+    with pytest.raises(ValueError, match="gọi fit"):
+        model.predict([[1]])
+    with pytest.raises(ValueError, match="gọi fit"):
+        model.kneighbors([[1]])
+    model.fit([[0], [1]], [0, 1])
+    with pytest.raises(ValueError, match="Số cột"):
+        model.predict([[1, 2]])
+    with pytest.raises(ValueError, match="X rỗng"):
+        model.kneighbors([])
+    with pytest.raises(ValueError, match="giá trị thiếu"):
+        model.predict_proba([[np.nan]])
+    with pytest.raises(ValueError, match="n_neighbors"):
+        model.kneighbors([[1]], n_neighbors=0)
+
+
+def test_knn_dataframe_and_string_labels():
+    """Nhận bảng pandas và nhãn chữ, giữ đúng thứ tự các cột xác suất."""
+    X = pd.DataFrame({"r": [1, 2, 10, 11]})
+    y = pd.Series(["o_lai", "o_lai", "roi_bo", "roi_bo"])
+    model = KNNClassifier(k=1).fit(X, y)
+    assert model.predict(X).tolist() == y.tolist()
+
+
+def test_knn_keeps_train_copy():
+    """Sửa mảng ngoài sau fit không được làm thay dữ liệu mà KNN đã lưu."""
+    X, y = np.array([[0.0], [10.0]]), np.array([0, 1])
+    model = KNNClassifier(k=1, standardize=False).fit(X, y)
+    X[:] = 1000
+    y[:] = 9
+    np.testing.assert_array_equal(model.predict([[0], [10]]), [0, 1])
