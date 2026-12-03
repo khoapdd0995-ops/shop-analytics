@@ -26,6 +26,11 @@ RESULT_KEYS = (
     "clean_data", "cleaning_stats", "column_mapping", "cleaning_options",
     "source_name", "rows_before", "cleaning_signature",
 )
+# Màu gắn với mã cụm, không phụ thuộc thứ tự xuất hiện hay tên nhóm người dùng đặt.
+CLUSTER_COLORS = {
+    0: "#636EFA", 1: "#EF553B", 2: "#00CC96", 3: "#AB63FA",
+    4: "#FFA15A", 5: "#19D3F3", 6: "#FF6692", 7: "#B6E880",
+}
 
 
 @st.cache_data(show_spinner=False, max_entries=3)
@@ -134,10 +139,12 @@ def render_segmentation():
         figure.add_trace(go.Scatter(
             x=comparison["k"], y=comparison["silhouette"],
             name="Silhouette", mode="lines+markers",
+            line={"color": CLUSTER_COLORS[0]},
         ))
         figure.add_trace(go.Scatter(
             x=comparison["k"], y=comparison["inertia"],
             name="Inertia", mode="lines+markers", yaxis="y2",
+            line={"color": CLUSTER_COLORS[1]},
         ))
         figure.update_layout(
             xaxis={"title": "Số cụm k", "dtick": 1},
@@ -198,6 +205,11 @@ def render_segmentation():
     summary = result["summary"].copy()
     summary["group_name"] = summary.index.map(names)
     summary["display_group"] = [f"{names[cluster]} (cụm {cluster})" for cluster in summary.index]
+    cluster_color_map = {
+        f"{names[cluster]} (cụm {cluster})": CLUSTER_COLORS[int(cluster)]
+        for cluster in summary.index
+    }
+    cluster_order = summary["display_group"].tolist()
     if len(summary) < k:
         st.warning(f"Yêu cầu {k} cụm nhưng chỉ có {len(summary)} cụm có khách, có thể do RFM trùng nhau. Hãy cân nhắc giảm k.")
     st.subheader("Đặc điểm từng cụm")
@@ -209,12 +221,18 @@ def render_segmentation():
         "group_name": "Tên nhóm",
     }
     st.dataframe(
-        summary.drop(columns="display_group").rename_axis("Cụm").reset_index().rename(columns=summary_labels),
+        summary.drop(columns="display_group").rename_axis("Cụm").reset_index()
+        .rename(columns=summary_labels).style.format({
+            "R trung bình": "{:.1f}", "F trung bình": "{:.1f}",
+            "M trung bình": "{:,.0f}", "Tỉ lệ (%)": "{:.1f}",
+        }),
         hide_index=True,
     )
     st.caption(f"Inertia trên RFM chuẩn hóa: {result['inertia']:.4f}; số vòng của lần chạy tốt nhất: {result['iterations']}.")
     st.plotly_chart(px.bar(
         summary, x="display_group", y="customer_count", color="display_group",
+        color_discrete_map=cluster_color_map,
+        category_orders={"display_group": cluster_order},
         labels={"display_group": "Nhóm", "customer_count": "Số khách"},
         title="Số khách mỗi cụm",
     ), use_container_width=True)
@@ -229,12 +247,14 @@ def render_segmentation():
     )
     st.plotly_chart(px.scatter(
         scatter_data, x="Monetary", y="Recency", color="display_group",
+        color_discrete_map=cluster_color_map,
+        category_orders={"display_group": cluster_order},
         hover_data=["Mã khách", "Frequency", "Tên nhóm"],
         labels={"Monetary": "M - Tổng chi tiêu", "Recency": "R - Số ngày chưa mua", "display_group": "Nhóm"},
         title="Recency theo Monetary (thang dữ liệu gốc)",
     ), use_container_width=True)
     st.subheader("Khách hàng và nhãn cụm")
-    st.dataframe(customer_table, hide_index=True)
+    st.dataframe(customer_table.style.format({"Monetary": "{:,.0f}"}), hide_index=True)
     st.download_button(
         "Tải bảng khách hàng CSV", data=customer_table.to_csv(index=False).encode("utf-8-sig"),
         file_name="customer_segments.csv", mime="text/csv",
