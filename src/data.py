@@ -1,0 +1,105 @@
+"""Đọc và làm sạch đơn hàng theo tên cột do người dùng chọn."""
+
+from os import PathLike
+from pathlib import Path
+from zipfile import BadZipFile
+
+import numpy as np
+import pandas as pd
+
+
+def read_orders(source, *, file_type=None):
+    """Đọc CSV/XLSX, giữ mã dạng gốc để tránh mất số 0 ở đầu."""
+    is_path = isinstance(source, (str, PathLike))
+    name = str(source) if is_path else getattr(source, "name", "")
+    extension = (file_type or Path(name).suffix).lower().lstrip(".")
+    if extension not in {"csv", "xlsx"}:
+        raise ValueError("Chỉ hỗ trợ CSV hoặc Excel .xlsx; hãy cung cấp file_type nếu file không có tên.")
+    position = None
+    if not is_path:
+        try:
+            position = source.tell()
+            source.seek(0)
+        except (AttributeError, OSError, ValueError):
+            raise ValueError("Đối tượng file phải hỗ trợ đọc và di chuyển con trỏ.") from None
+    try:
+        if extension == "csv":
+            return pd.read_csv(source, dtype=object, encoding="utf-8-sig")
+        return pd.read_excel(source, dtype=object, engine="openpyxl")
+    except (OSError, ValueError, UnicodeError, BadZipFile) as error:
+        raise ValueError(f"Không đọc được file đơn hàng: {error}") from error
+    finally:
+        if position is not None:
+            source.seek(position)
+
+
+def validate_columns(
+    data, *, order_col, customer_col, date_col, product_col, quantity_col, price_col
+):
+    """Kiểm tra ánh xạ cột để báo lỗi dễ hiểu trước khi xử lý."""
+    columns = {
+        "mã đơn": order_col,
+        "mã khách": customer_col,
+        "ngày": date_col,
+        "mã sản phẩm": product_col,
+        "số lượng": quantity_col,
+        "đơn giá": price_col,
+    }
+    missing = [f"{role}: {column!r}" for role, column in columns.items() if column not in data.columns]
+    if missing:
+        raise ValueError("Thiếu cột được chọn trong dữ liệu: " + "; ".join(missing))
+    if not data.columns.is_unique:
+        raise ValueError("Dữ liệu có tên cột trùng nhau; hãy đổi tên cột trước khi xử lý.")
+    if len(set(columns.values())) != len(columns):
+        raise ValueError("Mỗi vai trò phải chọn một cột riêng, không chọn trùng cột.")
+
+
+def clean_orders(
+    data, *, order_col, customer_col, date_col, product_col, quantity_col,
+    price_col, total_col="line_total", cancel_prefix="C", date_format=None
+):
+    """Loại dòng lỗi theo thứ tự, chỉ đếm mỗi dòng một lần để tổng dễ đối chiếu.
+
+    Thứ tự: thiếu mã khách, ngày sai, số sai/thiếu/vô hạn, số lượng <= 0,
+    đơn giá <= 0, đơn hủy. Truyền None hoặc chuỗi rỗng để tắt lọc đơn hủy.
+    total_col cho phép đặt tên cột thành tiền; không ghi đè cột đã tồn tại.
+    date_format cho phép chỉ rõ định dạng ngày khi dữ liệu có thể gây nhầm lẫn.
+    """
+    validate_columns(
+        data, order_col=order_col, customer_col=customer_col, date_col=date_col,
+        product_col=product_col, quantity_col=quantity_col, price_col=price_col,
+    )
+    if not isinstance(total_col, str) or not total_col.strip():
+        raise ValueError("Tên cột thành tiền phải là chuỗi không rỗng.")
+    if total_col in data.columns:
+        raise ValueError(f"Cột thành tiền {total_col!r} đã tồn tại; hãy chọn tên khác.")
+    if cancel_prefix is not None and not isinstance(cancel_prefix, str):
+        raise ValueError("Tiền tố đơn hủy phải là chuỗi hoặc None.")
+
+    result = data.copy(deep=True)
+    result[date_col] = pd.to_datetime(
+        result[date_col], errors="coerce", format=date_format or "mixed"
+    )
+    result[quantity_col] = pd.to_numeric(result[quantity_col], errors="coerce")
+    result[price_col] = pd.to_numeric(result[price_col], errors="coerce")
+    customer = result[customer_col].astype("string").str.strip()
+    cancelled = pd.Series(False, index=result.index)
+    if cancel_prefix:
+        cancelled = result[order_col].astype("string").str.strip().str.startswith(cancel_prefix, na=False)
+    reasons = [
+        ("Thiếu mã khách", customer.isna() | customer.eq("").fillna(False)),
+        ("Ngày không hợp lệ", result[date_col].isna()),
+        ("Số không hợp lệ", ~(np.isfinite(result[quantity_col]) & np.isfinite(result[price_col])).fillna(False)),
+        ("Số lượng không dương", result[quantity_col].le(0)),
+        ("Đơn giá không dương", result[price_col].le(0)),
+        ("Đơn hủy", cancelled),
+    ]
+    keep = pd.Series(True, index=result.index)
+    statistics = []
+    for reason, invalid in reasons:
+        removed = keep & invalid.fillna(False)
+        statistics.append({"ly_do": reason, "so_dong_bo": int(removed.sum())})
+        keep &= ~removed
+    result = result.loc[keep].copy()
+    result[total_col] = result[quantity_col] * result[price_col]
+    return result.reset_index(drop=True), pd.DataFrame(statistics)
