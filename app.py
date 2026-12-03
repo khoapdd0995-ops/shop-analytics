@@ -1,4 +1,4 @@
-"""Giao diện tải đơn hàng, chọn cột và xem kết quả làm sạch."""
+"""Giao diện chuẩn bị dữ liệu và phân khúc khách hàng theo RFM."""
 
 from hashlib import sha256
 from io import BytesIO
@@ -6,8 +6,12 @@ from pathlib import Path
 import unicodedata
 
 import streamlit as st
+import plotly.express as px
+import plotly.graph_objects as go
 
 from src.data import clean_orders, read_orders, validate_columns
+from src.ml import fit_zscore, transform_zscore
+from src.rfm import calculate_rfm, choose_k, kmeans, summarize_clusters
 
 
 ROLES = {
@@ -30,6 +34,21 @@ def load_data(content, file_type):
     return read_orders(BytesIO(content), file_type=file_type)
 
 
+@st.cache_data(show_spinner=False, max_entries=5)
+def cached_choose_k(normalized, k_max, seed=42):
+    """Giữ kết quả thử k để đổi tên nhóm không phải chạy lại nhiều mô hình."""
+    return choose_k(normalized, k_min=2, k_max=k_max, seed=seed)
+
+
+def clear_segmentation():
+    """Xóa phân cụm và tên nhóm cũ khi đầu vào đổi để tránh gắn nhãn nhầm khách."""
+    st.session_state.pop("segmentation_result", None)
+    st.session_state.pop("segmentation_signature", None)
+    for key in list(st.session_state):
+        if key.startswith("cluster_name_"):
+            st.session_state.pop(key, None)
+
+
 def normalize_name(name):
     """Bỏ dấu và ký tự phân cách để gợi ý cột từ nhiều cách đặt tên."""
     normalized = unicodedata.normalize("NFD", str(name).lower().replace("đ", "d"))
@@ -49,6 +68,177 @@ def clear_clean_data():
     """Xóa kết quả cũ khi nguồn hoặc lựa chọn đổi để tránh dùng sai dữ liệu."""
     for key in RESULT_KEYS:
         st.session_state.pop(key, None)
+    clear_segmentation()
+    st.session_state.pop("rfm_snapshot_date", None)
+
+
+def render_segmentation():
+    """Hiển thị phân khúc từ dữ liệu sạch, giao việc tính toán cho các module src."""
+    st.divider()
+    st.header("Phân khúc khách hàng")
+    if "clean_data" not in st.session_state or st.session_state["clean_data"].empty:
+        clear_segmentation()
+        st.info("Hãy quay lại phần chuẩn bị dữ liệu phía trên, chọn cột và bấm Làm sạch dữ liệu trước khi phân khúc khách hàng.")
+        return
+    clean = st.session_state["clean_data"]
+    mapping = st.session_state["column_mapping"]
+    options = st.session_state["cleaning_options"]
+    rfm_columns = {
+        "customer_col": mapping["customer_col"], "order_col": mapping["order_col"],
+        "date_col": mapping["date_col"], "total_col": options["total_col"],
+    }
+    try:
+        default_rfm = calculate_rfm(clean, **rfm_columns)
+        default_date = default_rfm.attrs["snapshot_date"].date()
+        cutoff = st.date_input(
+            "Ngày chốt RFM", value=default_date, key="rfm_snapshot_date",
+            help="Mặc định là ngày mua lớn nhất cộng một ngày. R là số ngày khách chưa quay lại tính đến ngày chốt.",
+        )
+        rfm = (default_rfm if cutoff == default_date
+               else calculate_rfm(clean, snapshot_date=cutoff, **rfm_columns))
+    except ValueError as error:
+        clear_segmentation()
+        st.error(str(error))
+        return
+    except Exception:
+        clear_segmentation()
+        st.error("Không tính được RFM. Hãy kiểm tra ngày chốt và dữ liệu đã làm sạch.")
+        return
+
+    st.subheader("20 khách đầu trong bảng RFM")
+    st.caption("R: số ngày từ lần mua cuối; F: số đơn khác nhau; M: tổng thành tiền. Bảng này giữ thang dữ liệu gốc.")
+    st.dataframe(rfm.head(20))
+    n_customers = len(rfm)
+    if n_customers < 3:
+        clear_segmentation()
+        st.warning(f"Chỉ có {n_customers} khách. Cần ít nhất 3 khách để đánh giá và phân khúc; hãy bổ sung dữ liệu rồi làm sạch lại.")
+        return
+    try:
+        values = rfm[["Recency", "Frequency", "Monetary"]].to_numpy()
+        mean, std = fit_zscore(values)
+        normalized = transform_zscore(values, mean, std)
+    except ValueError as error:
+        clear_segmentation()
+        st.error(str(error))
+        return
+
+    st.subheader("So sánh số cụm")
+    k_max = min(6, n_customers - 1)
+    if k_max < 6:
+        st.info(f"Có {n_customers} khách nên chỉ thử k từ 2 đến {k_max}; silhouette cần số cụm nhỏ hơn số khách.")
+    try:
+        with st.spinner("Đang so sánh silhouette và inertia..."):
+            comparison, suggested = cached_choose_k(normalized, k_max, seed=42)
+        st.dataframe(comparison, hide_index=True)
+        figure = go.Figure()
+        figure.add_trace(go.Scatter(
+            x=comparison["k"], y=comparison["silhouette"],
+            name="Silhouette", mode="lines+markers",
+        ))
+        figure.add_trace(go.Scatter(
+            x=comparison["k"], y=comparison["inertia"],
+            name="Inertia", mode="lines+markers", yaxis="y2",
+        ))
+        figure.update_layout(
+            xaxis={"title": "Số cụm k", "dtick": 1},
+            yaxis={"title": "Silhouette"},
+            yaxis2={"title": "Inertia", "overlaying": "y", "side": "right", "showgrid": False},
+            legend={"orientation": "h", "y": 1.15},
+        )
+        st.plotly_chart(figure, use_container_width=True)
+        st.info(f"Silhouette cao nhất ở k = {suggested}")
+        st.caption("Silhouette càng cao, các nhóm càng rõ. Inertia càng thấp, nhóm càng gọn; hai đường dùng hai trục tung khác nhau. Khi quá 3.000 khách, silhouette được ước lượng trên mẫu có seed cố định.")
+    except ValueError as error:
+        st.warning(str(error))
+    except Exception:
+        st.warning("Chưa so sánh được số cụm. Bạn vẫn có thể chọn k và thử phân cụm bên dưới.")
+
+    k = st.number_input("Số cụm k", min_value=2, max_value=8, value=3, step=1)
+    signature = (st.session_state["cleaning_signature"], cutoff.isoformat(), k)
+    if st.session_state.get("segmentation_signature") != signature:
+        clear_segmentation()
+    enough_customers = n_customers >= k
+    if not enough_customers:
+        st.warning(f"Có {n_customers} khách, ít hơn k = {k}. Hãy giảm số cụm hoặc bổ sung khách hàng.")
+    if st.button("Phân cụm", disabled=not enough_customers, type="primary"):
+        clear_segmentation()
+        try:
+            with st.spinner("Đang phân cụm khách hàng..."):
+                labels, centroids, inertia, iterations = kmeans(normalized, k, seed=42)
+                customers = rfm.assign(cluster=labels)
+                summary = summarize_clusters(customers)
+            st.session_state["segmentation_result"] = {
+                "customers": customers, "summary": summary,
+                "centroids": centroids, "inertia": inertia, "iterations": iterations,
+                "mean": mean, "std": std, "k": k, "seed": 42,
+                "snapshot_date": cutoff,
+            }
+            st.session_state["segmentation_signature"] = signature
+        except ValueError as error:
+            st.error(str(error))
+            return
+        except Exception:
+            st.error("Không phân cụm được dữ liệu hiện tại. Hãy kiểm tra RFM hoặc chọn số cụm nhỏ hơn.")
+            return
+
+    result = st.session_state.get("segmentation_result")
+    if result is None:
+        st.info("Chọn số cụm và bấm Phân cụm để xem kết quả.")
+        return
+    st.subheader("Đặt tên nhóm")
+    st.caption("Bạn tự đặt tên dựa trên đặc điểm RFM. Mã cụm vẫn được giữ để phân biệt khi tên trùng nhau.")
+    names = {}
+    for cluster in result["summary"].index:
+        label = st.text_input(
+            f"Tên nhóm cho cụm {cluster}", value=f"Nhóm {cluster}",
+            key=f"cluster_name_{cluster}",
+        ).strip()
+        names[cluster] = label or f"Nhóm {cluster}"
+    result["names"] = names
+    summary = result["summary"].copy()
+    summary["group_name"] = summary.index.map(names)
+    summary["display_group"] = [f"{names[cluster]} (cụm {cluster})" for cluster in summary.index]
+    if len(summary) < k:
+        st.warning(f"Yêu cầu {k} cụm nhưng chỉ có {len(summary)} cụm có khách, có thể do RFM trùng nhau. Hãy cân nhắc giảm k.")
+    st.subheader("Đặc điểm từng cụm")
+    st.caption("Trung bình RFM dùng thang gốc. 'cao' nghĩa là lớn hơn hoặc bằng trung bình toàn bộ khách, còn lại là 'thấp'. R cao nghĩa là khách lâu chưa quay lại; các mô tả này không tự kết luận khách tốt hay xấu.")
+    summary_labels = {
+        "customer_count": "Số khách", "percentage": "Tỉ lệ (%)",
+        "R_mean": "R trung bình", "F_mean": "F trung bình", "M_mean": "M trung bình",
+        "R_level": "Mức R", "F_level": "Mức F", "M_level": "Mức M",
+        "group_name": "Tên nhóm",
+    }
+    st.dataframe(
+        summary.drop(columns="display_group").rename_axis("Cụm").reset_index().rename(columns=summary_labels),
+        hide_index=True,
+    )
+    st.caption(f"Inertia trên RFM chuẩn hóa: {result['inertia']:.4f}; số vòng của lần chạy tốt nhất: {result['iterations']}.")
+    st.plotly_chart(px.bar(
+        summary, x="display_group", y="customer_count", color="display_group",
+        labels={"display_group": "Nhóm", "customer_count": "Số khách"},
+        title="Số khách mỗi cụm",
+    ), use_container_width=True)
+
+    customers = result["customers"].copy()
+    customers["group_name"] = customers["cluster"].map(names)
+    customer_table = customers.rename_axis("Mã khách").reset_index().rename(
+        columns={"cluster": "Cụm", "group_name": "Tên nhóm"}
+    )
+    scatter_data = customer_table.assign(
+        display_group=[f"{names[cluster]} (cụm {cluster})" for cluster in customer_table["Cụm"]]
+    )
+    st.plotly_chart(px.scatter(
+        scatter_data, x="Monetary", y="Recency", color="display_group",
+        hover_data=["Mã khách", "Frequency", "Tên nhóm"],
+        labels={"Monetary": "M - Tổng chi tiêu", "Recency": "R - Số ngày chưa mua", "display_group": "Nhóm"},
+        title="Recency theo Monetary (thang dữ liệu gốc)",
+    ), use_container_width=True)
+    st.subheader("Khách hàng và nhãn cụm")
+    st.dataframe(customer_table, hide_index=True)
+    st.download_button(
+        "Tải bảng khách hàng CSV", data=customer_table.to_csv(index=False).encode("utf-8-sig"),
+        file_name="customer_segments.csv", mime="text/csv",
+    )
 
 
 def main():
@@ -156,6 +346,7 @@ def main():
             "source_name": source_name, "rows_before": len(data),
             "cleaning_signature": signature,
         })
+        clear_segmentation()
 
     if "clean_data" in st.session_state:
         clean = st.session_state["clean_data"]
@@ -181,6 +372,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+        render_segmentation()
     except Exception:
         clear_clean_data()
         st.error("Không thể hiển thị dữ liệu hiện tại. Hãy kiểm tra file và các cột đã chọn, sau đó tải lại.")

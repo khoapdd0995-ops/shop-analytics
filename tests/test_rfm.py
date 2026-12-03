@@ -4,7 +4,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.rfm import calculate_rfm, choose_k, kmeans, silhouette_samples, silhouette_score
+from src.rfm import (
+    calculate_rfm, choose_k, kmeans, silhouette_samples, silhouette_score, summarize_clusters,
+)
 
 
 @pytest.fixture
@@ -340,3 +342,85 @@ def test_silhouette_invalid_sampling_options(options, message):
     """Giới hạn lấy mẫu và seed phải hợp lệ trước khi cấp phát khoảng cách."""
     with pytest.raises(ValueError, match=message):
         silhouette_score([0, 1, 10, 11], [0, 0, 1, 1], **options)
+
+
+@pytest.fixture
+def clustered_rfm():
+    """Bốn khách cho trung bình toàn bộ R=82.5,F=1.5,M=130."""
+    return pd.DataFrame({
+        "Recency": [10, 20, 100, 200], "Frequency": [3, 1, 1, 1],
+        "Monetary": [300, 100, 50, 70], "cluster": [0, 0, 1, 1],
+    }, index=["A", "B", "C", "D"])
+
+
+def test_summarize_clusters_hand_calculated(clustered_rfm):
+    """Hai nhóm đều 2 khách, 50%; trung bình lần lượt 15/2/200 và 150/1/60."""
+    original = clustered_rfm.copy(deep=True)
+    result = summarize_clusters(clustered_rfm)
+    assert result.loc[0].to_dict() == {
+        "customer_count": 2, "percentage": 50,
+        "R_mean": 15, "F_mean": 2, "M_mean": 200,
+        "R_level": "thấp", "F_level": "cao", "M_level": "cao",
+    }
+    assert result.loc[1].to_dict() == {
+        "customer_count": 2, "percentage": 50,
+        "R_mean": 150, "F_mean": 1, "M_mean": 60,
+        "R_level": "cao", "F_level": "thấp", "M_level": "thấp",
+    }
+    assert result["percentage"].sum() == pytest.approx(100)
+    pd.testing.assert_frame_equal(clustered_rfm, original)
+
+
+@pytest.mark.parametrize("categorical", [False, True])
+def test_summarize_clusters_missing_cluster_id(clustered_rfm, categorical):
+    """Nhãn 0 và 2, thiếu cụm 1, không được sinh dòng cụm rỗng hoặc lỗi."""
+    data = clustered_rfm.copy()
+    data["cluster"] = [0, 0, 2, 2]
+    if categorical:
+        data["cluster"] = pd.Categorical(data["cluster"], categories=[0, 1, 2])
+    result = summarize_clusters(data)
+    assert result.index.tolist() == [0, 2]
+    assert result["customer_count"].tolist() == [2, 2]
+    assert result["percentage"].tolist() == [50, 50]
+
+
+def test_summarize_clusters_weighted_global_average(clustered_rfm):
+    """Mốc so sánh tính theo mọi khách, không lấy trung bình không trọng số giữa cụm."""
+    data = clustered_rfm.copy()
+    data["cluster"] = [0, 0, 0, 1]
+    result = summarize_clusters(data)
+    assert result.loc[0, "percentage"] == 75
+    assert result.loc[1, "percentage"] == 25
+    assert result.loc[0, "R_level"] == "thấp"
+    assert result.loc[1, "R_level"] == "cao"
+
+
+def test_summarize_clusters_equal_mean(clustered_rfm):
+    """Quy ước bằng trung bình là cao, chỉ dùng hai từ cao hoặc thấp."""
+    data = clustered_rfm.assign(Frequency=1)
+    assert summarize_clusters(data)["F_level"].tolist() == ["cao", "cao"]
+
+
+def test_summarize_clusters_custom_columns(clustered_rfm):
+    """Có thể truyền tên cột để dùng bảng RFM mang tên khác."""
+    data = clustered_rfm.rename(columns={"cluster": "cum", "Recency": "r", "Frequency": "f", "Monetary": "m"})
+    result = summarize_clusters(data, cluster_col="cum", r_col="r", f_col="f", m_col="m")
+    assert result.loc[0, "M_mean"] == 200
+
+
+def test_summarize_clusters_empty(clustered_rfm):
+    """Bảng rỗng phải báo tiếng Việt trước khi tính tỉ lệ phần trăm."""
+    with pytest.raises(ValueError, match="RFM rỗng"):
+        summarize_clusters(clustered_rfm.iloc[:0])
+
+
+def test_summarize_clusters_missing_column(clustered_rfm):
+    """Báo rõ cột cần có để tóm tắt cụm."""
+    with pytest.raises(ValueError, match="Thiếu cột.*cluster"):
+        summarize_clusters(clustered_rfm.drop(columns="cluster"))
+
+
+def test_summarize_clusters_missing_label(clustered_rfm):
+    """Không âm thầm bỏ khách thiếu nhãn khỏi mẫu số phần trăm."""
+    with pytest.raises(ValueError, match="không được thiếu nhãn"):
+        summarize_clusters(clustered_rfm.assign(cluster=[0, 0, 1, None]))

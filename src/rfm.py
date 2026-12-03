@@ -284,3 +284,43 @@ def choose_k(data, k_min=2, k_max=6, *, seed=42, max_samples=3000):
         raise ValueError("Không có k nào tạo được đủ cụm hợp lệ để tính silhouette.")
     best_k = int(table.loc[table["silhouette"].idxmax(), "k"])
     return table, best_k
+
+
+def summarize_clusters(
+    rfm, *, cluster_col="cluster", r_col="Recency", f_col="Frequency", m_col="Monetary"
+):
+    """Tóm tắt số khách, phần trăm và trung bình RFM gốc để chủ shop so sánh nhóm.
+
+    Chỉ mô tả 'cao' khi trung bình cụm >= trung bình toàn bộ khách, còn lại
+    là 'thấp'; không tự đặt tên nhóm. Chỉ trả các cụm thực sự có khách,
+    kể cả nhãn không liên tiếp hoặc categorical có cụm không được dùng.
+    """
+    if rfm.empty:
+        raise ValueError("Bảng RFM rỗng; chưa có khách để tóm tắt cụm.")
+    columns = [cluster_col, r_col, f_col, m_col]
+    missing = [column for column in columns if column not in rfm.columns]
+    if missing:
+        raise ValueError("Thiếu cột tóm tắt cụm: " + ", ".join(map(str, missing)))
+    if not rfm.columns.is_unique or len(set(columns)) != 4:
+        raise ValueError("Các cột cụm và RFM phải có tên riêng, không chọn trùng.")
+    if rfm[cluster_col].isna().any():
+        raise ValueError("Mỗi khách phải có nhãn cụm; không được thiếu nhãn.")
+    working = rfm.loc[:, columns].copy()
+    for column in (r_col, f_col, m_col):
+        try:
+            working[column] = pd.to_numeric(working[column], errors="raise")
+        except (TypeError, ValueError) as error:
+            raise ValueError("R, F, M phải là số hợp lệ theo thang dữ liệu gốc.") from error
+        if not np.isfinite(working[column]).all():
+            raise ValueError("R, F, M không được thiếu hoặc vô hạn.")
+    grouped = working.groupby(cluster_col, observed=True, sort=True)
+    result = grouped.agg(
+        customer_count=(r_col, "size"),
+        R_mean=(r_col, "mean"), F_mean=(f_col, "mean"), M_mean=(m_col, "mean"),
+    )
+    result.insert(1, "percentage", result["customer_count"] / len(working) * 100)
+    for label, column in (("R", r_col), ("F", f_col), ("M", m_col)):
+        result[f"{label}_level"] = np.where(
+            result[f"{label}_mean"] >= working[column].mean(), "cao", "thấp"
+        )
+    return result
