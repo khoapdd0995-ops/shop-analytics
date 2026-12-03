@@ -1,9 +1,11 @@
 """Kiểm tra đặc trưng, nhãn và biên cửa sổ bằng lịch sử mua nhỏ."""
 
+import numpy as np
 import pandas as pd
 import pytest
 
-from src.churn import build_churn_dataset, default_cutoff
+from src.churn import DecisionTree, build_churn_dataset, default_cutoff, gini_impurity
+from src.ml import classification_metrics, confusion_matrix
 
 
 @pytest.fixture
@@ -149,3 +151,203 @@ def test_renamed_columns(orders):
                                  product_col="item", total_col="amount")
     assert result.buyer.tolist() == ["A", "B", "D", "E"]
     assert result.churn.tolist() == [0, 1, 0, 1]
+
+
+@pytest.mark.parametrize("labels,expected", [([0, 0, 0, 1], 0.375), ([0, 1], 0.5), ([1, 1, 1], 0)])
+def test_gini_hand_calculated(labels, expected):
+    """Đối chiếu độ bẩn nhóm khách bằng tỉ lệ lớp tính tay."""
+    assert gini_impurity(labels) == pytest.approx(expected)
+
+
+def test_tree_hand_calculated_threshold_tie():
+    """Ngưỡng 2.5/4.5 cùng giảm 0.25, chọn 2.5 và accuracy=5/6 ở độ sâu 1."""
+    X = np.arange(1, 7).reshape(-1, 1)
+    y = np.array([0, 0, 1, 0, 1, 1])
+    tree = DecisionTree(max_depth=1).fit(X, y)
+    assert tree.root_["gini"] == pytest.approx(0.5)
+    assert tree.root_["threshold"] == 2.5
+    weighted = (tree.root_["left"]["gini"] * 2 + tree.root_["right"]["gini"] * 4) / 6
+    assert weighted == pytest.approx(0.25)
+    np.testing.assert_array_equal(tree.predict(X), [0, 0, 1, 1, 1, 1])
+    assert classification_metrics(confusion_matrix(y, tree.predict(X)))["accuracy"] == pytest.approx(5 / 6)
+    assert tree.get_depth() == 1 and tree.get_n_leaves() == 2
+    np.testing.assert_array_equal(tree.classes_, [0, 1])
+    np.testing.assert_allclose(tree.predict_proba([[5]]), [[0.25, 0.75]])
+    description = tree.describe_tree(["recency"])
+    assert isinstance(description, str) and "recency <= 2.5" in description
+    assert "Ngược lại" in description and "số mẫu 4" in description
+
+
+def test_tree_no_depth_argument_limit_fits_training_example():
+    """max_depth=None cho tối đa 50 tầng và học đúng cả sáu mẫu nhỏ."""
+    X, y = np.arange(1, 7).reshape(-1, 1), [0, 0, 1, 0, 1, 1]
+    tree = DecisionTree(max_depth=None).fit(X, y)
+    assert tree.max_depth_ == 50
+    np.testing.assert_array_equal(tree.predict(X), y)
+
+
+def test_tree_feature_selection_and_importance():
+    """Đặc trưng 0 chia thuần tại 2.5 nên quan trọng bằng 1, đặc trưng 1 bằng 0."""
+    tree = DecisionTree().fit([[1, 10], [2, 20], [3, 10], [4, 20]], [0, 0, 1, 1])
+    assert tree.root_["feature"] == 0 and tree.root_["threshold"] == 2.5
+    np.testing.assert_allclose(tree.feature_importances_, [1, 0])
+
+
+def test_tree_feature_index_tie():
+    """Hai đặc trưng giống nhau phải chọn chỉ số 0, không phụ thuộc thứ tự bốc."""
+    tree = DecisionTree().fit([[1, 1], [2, 2], [3, 3], [4, 4]], [0, 0, 1, 1])
+    assert tree.root_["feature"] == 0
+    assert tree.root_["threshold"] == 2.5
+
+
+def test_tree_min_samples_leaf():
+    """Không chia tại 1.5 khi nhánh trái chỉ một khách, mọi lá phải có ít nhất hai."""
+    tree = DecisionTree(min_samples_leaf=2).fit(np.arange(1, 7).reshape(-1, 1), [0, 1, 1, 1, 1, 1])
+    assert tree.root_["threshold"] != 1.5
+    assert tree.root_["threshold"] == 2.5
+    nodes = [tree.root_]
+    while nodes:
+        node = nodes.pop()
+        if node["feature"] is None:
+            assert node["n_samples"] >= 2
+        else:
+            nodes.extend([node["left"], node["right"]])
+
+
+def test_tree_constant_features():
+    """Cột hằng không có câu hỏi hợp lệ, lớp hòa chọn nhãn nhỏ hơn."""
+    tree = DecisionTree().fit([[7, 7]] * 4, [1, 0, 1, 0])
+    assert tree.get_depth() == 0 and tree.get_n_leaves() == 1
+    np.testing.assert_array_equal(tree.predict([[7, 7]]), [0])
+    np.testing.assert_array_equal(tree.feature_importances_, [0, 0])
+
+
+def test_tree_single_class():
+    """Tất cả khách cùng một lớp thì không cần chia và xác suất lớp đó bằng 1."""
+    tree = DecisionTree().fit([[1], [2], [3]], [5, 5, 5])
+    assert tree.get_n_leaves() == 1 and tree.get_depth() == 0
+    np.testing.assert_array_equal(tree.classes_, [5])
+    np.testing.assert_allclose(tree.predict_proba([[9]]), [[1]])
+
+
+def test_tree_depth_zero_and_majority_tie():
+    """Độ sâu 0 chỉ một lá, hòa thì chọn nhãn -7 trước nhãn 3."""
+    tree = DecisionTree(max_depth=0).fit([[1], [2]], [3, -7])
+    np.testing.assert_array_equal(tree.classes_, [-7, 3])
+    np.testing.assert_array_equal(tree.predict([[1], [9]]), [-7, -7])
+    np.testing.assert_allclose(tree.predict_proba([[1]]), [[0.5, 0.5]])
+    assert tree.get_depth() == 0
+    np.testing.assert_array_equal(tree.feature_importances_, [0])
+
+
+def test_tree_min_samples_split_stops():
+    """Nút chưa đủ số mẫu tối thiểu không được chia dù có câu hỏi tách thuần."""
+    tree = DecisionTree(min_samples_split=5).fit([[1], [2], [3], [4]], [0, 0, 1, 1])
+    assert tree.get_n_leaves() == 1
+
+
+def test_tree_multiclass_probabilities():
+    """Ba lớp có thứ tự tăng dần và mỗi hàng xác suất tổng bằng 1."""
+    X, y = [[1], [2], [3], [4], [5], [6]], [2, 2, 5, 5, 9, 9]
+    tree = DecisionTree().fit(X, y)
+    np.testing.assert_array_equal(tree.classes_, [2, 5, 9])
+    np.testing.assert_array_equal(tree.predict(X), y)
+    proba = tree.predict_proba(X)
+    assert proba.shape == (6, 3)
+    np.testing.assert_allclose(proba.sum(axis=1), np.ones(6))
+    assert tree.feature_importances_.sum() == pytest.approx(1)
+
+
+def test_tree_dataframe_and_string_labels():
+    """Nhận bảng pandas, chuyển đặc trưng sang float và giữ nhãn chữ."""
+    X = pd.DataFrame({"recency": ["1", "2", "3", "4"]})
+    y = pd.Series(["o_lai", "o_lai", "roi_bo", "roi_bo"])
+    original = X.copy(deep=True)
+    tree = DecisionTree().fit(X, y)
+    assert tree.predict(X).tolist() == y.tolist()
+    pd.testing.assert_frame_equal(X, original)
+
+
+def test_tree_random_features_seed():
+    """Một đặc trưng mỗi nút: seed giống cho cùng cây, seed 43 chọn cột khác 42."""
+    X = np.tile(np.arange(1, 9).reshape(-1, 1), (1, 5))
+    y = [0] * 4 + [1] * 4
+    names = [f"f{index}" for index in range(5)]
+    first = DecisionTree(max_features=1, seed=42).fit(X, y)
+    repeated = DecisionTree(max_features=1, seed=42).fit(X, y)
+    different = DecisionTree(max_features=1, seed=43).fit(X, y)
+    assert first.describe_tree(names) == repeated.describe_tree(names)
+    assert first.root_["feature"] != different.root_["feature"]
+    np.testing.assert_array_equal(first.predict_proba(X), repeated.predict_proba(X))
+
+
+def test_tree_sqrt_features():
+    """sqrt của chín đặc trưng cho đúng ba cột ứng viên mỗi nút."""
+    X = np.tile(np.arange(1, 5).reshape(-1, 1), (1, 9))
+    tree = DecisionTree(max_features="sqrt").fit(X, [0, 0, 1, 1])
+    assert tree.max_features_ == 3
+
+
+@pytest.mark.parametrize("X,message", [
+    ([], "X rỗng"), (np.empty((2, 0)), "X rỗng"),
+    ([["abc"], ["xyz"]], "số hợp lệ"),
+    ([[1], [np.nan]], "giá trị thiếu"), ([[1], [np.inf]], "vô hạn"),
+    ([1, 2], "hai chiều"),
+])
+def test_tree_invalid_features(X, message):
+    """Đặc trưng rỗng, sai dạng hoặc thiếu số phải báo tiếng Việt."""
+    with pytest.raises(ValueError, match=message):
+        DecisionTree().fit(X, [0, 1])
+
+
+def test_tree_label_length_mismatch():
+    """Nhãn cần khớp từng khách để không học sai kết quả."""
+    with pytest.raises(ValueError, match="cùng số mẫu"):
+        DecisionTree().fit([[1], [2]], [0])
+
+
+@pytest.mark.parametrize("options,message", [
+    ({"max_depth": -1}, "max_depth"), ({"max_depth": 1.5}, "max_depth"),
+    ({"min_samples_split": 1}, "min_samples_split"),
+    ({"min_samples_leaf": 0}, "min_samples_leaf"),
+    ({"max_features": "bad"}, "max_features"),
+    ({"max_features": 0}, "max_features"), ({"max_features": 1.5}, "max_features"),
+    ({"max_features": True}, "max_features"), ({"seed": -1}, "seed"),
+])
+def test_tree_invalid_parameters(options, message):
+    """Giới hạn không hợp lệ phải bị chặn trước khi cây huấn luyện."""
+    with pytest.raises(ValueError, match=message):
+        DecisionTree(**options)
+
+
+def test_tree_too_many_random_features():
+    """Không thể chọn hai đặc trưng nếu dữ liệu chỉ có một cột."""
+    with pytest.raises(ValueError, match="max_features"):
+        DecisionTree(max_features=2).fit([[1], [2]], [0, 1])
+
+
+def test_tree_predict_before_fit():
+    """Các thao tác trên cây chưa học phải báo rõ cần gọi fit."""
+    tree = DecisionTree()
+    with pytest.raises(ValueError, match="gọi fit"):
+        tree.predict([[1]])
+    with pytest.raises(ValueError, match="gọi fit"):
+        tree.predict_proba([[1]])
+
+
+def test_tree_predict_wrong_columns_and_invalid_values():
+    """Dữ liệu mới cần cùng số đặc trưng và không có giá trị thiếu."""
+    tree = DecisionTree().fit([[1], [2]], [0, 1])
+    with pytest.raises(ValueError, match="Số cột"):
+        tree.predict([[1, 2]])
+    with pytest.raises(ValueError, match="giá trị thiếu"):
+        tree.predict_proba([[np.nan]])
+    with pytest.raises(ValueError, match="X rỗng"):
+        tree.predict([])
+
+
+def test_tree_describe_wrong_names():
+    """Mô tả cần đủ tên đặc trưng để không diễn giải nhầm câu hỏi."""
+    tree = DecisionTree().fit([[1], [2]], [0, 1])
+    with pytest.raises(ValueError, match="Số tên đặc trưng"):
+        tree.describe_tree([])
