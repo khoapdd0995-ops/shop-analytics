@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from src.ml import fit_zscore, transform_zscore
+from src.ml import fit_zscore, train_test_split, transform_zscore
 
 
 def test_population_mean_std_and_zscores():
@@ -122,3 +122,138 @@ def test_invalid_parameters(mean, std, message):
     """Tham số sai phải bị chặn để tránh broadcasting cho ra kết quả nhầm."""
     with pytest.raises(ValueError, match=message):
         transform_zscore([[1], [2]], mean, std)
+
+
+def test_split_ten_samples_without_loss_or_overlap():
+    """10 mẫu chia 20% ra 8/2, hợp đúng dữ liệu gốc và không trùng mẫu."""
+    data = np.arange(10)
+    original = data.copy()
+    train, test = train_test_split(data)
+    assert len(train) == 8 and len(test) == 2
+    assert set(train).isdisjoint(test)
+    np.testing.assert_array_equal(np.sort(np.concatenate([train, test])), original)
+    np.testing.assert_array_equal(data, original)
+
+
+def test_split_rounds_test_size_up():
+    """7 mẫu chia 20% làm tròn lên 2 test, còn 5 train."""
+    train, test = train_test_split(np.arange(7), test_size=0.2)
+    assert (len(train), len(test)) == (5, 2)
+
+
+@pytest.mark.parametrize("stratify", [False, True])
+def test_split_preserves_feature_label_pairs(stratify):
+    """Hai cột và nhãn đi cùng chỉ số gốc, không sửa dữ liệu hay mất mẫu."""
+    ids = np.arange(10)
+    data = np.column_stack([ids, ids * 10])
+    labels = ids % 2
+    original_data, original_labels = data.copy(), labels.copy()
+    train, test, y_train, y_test = train_test_split(data, labels, stratify=stratify)
+    assert train.shape == (8, 2) and test.shape == (2, 2)
+    assert set(train[:, 0]).isdisjoint(test[:, 0])
+    np.testing.assert_array_equal(np.sort(np.concatenate([train[:, 0], test[:, 0]])), ids)
+    np.testing.assert_array_equal(y_train, train[:, 0] % 2)
+    np.testing.assert_array_equal(y_test, test[:, 0] % 2)
+    np.testing.assert_array_equal(train[:, 1], train[:, 0] * 10)
+    np.testing.assert_array_equal(test[:, 1], test[:, 0] * 10)
+    np.testing.assert_array_equal(data, original_data)
+    np.testing.assert_array_equal(labels, original_labels)
+
+
+def test_stratified_split_keeps_class_proportions():
+    """20 mẫu gồm 12/8 của hai lớp: test 5 gồm 3/2, train 15 gồm 9/6."""
+    data = np.arange(20)
+    labels = np.array(["A"] * 12 + ["B"] * 8)
+    train, test, y_train, y_test = train_test_split(data, labels, test_size=0.25, stratify=True)
+    assert (len(train), len(test)) == (15, 5)
+    assert np.count_nonzero(y_train == "A") == 9
+    assert np.count_nonzero(y_train == "B") == 6
+    assert np.count_nonzero(y_test == "A") == 3
+    assert np.count_nonzero(y_test == "B") == 2
+    np.testing.assert_array_equal(y_train, labels[train])
+    np.testing.assert_array_equal(y_test, labels[test])
+
+
+@pytest.mark.parametrize("counts,ratio", [([5, 5], 0.3), ([2, 2, 16], 0.15)])
+def test_stratified_rounding_keeps_all_classes(counts, ratio):
+    """Làm tròn vẫn giữ đúng tổng test và ít nhất một mẫu mỗi lớp ở mỗi tập."""
+    labels = np.repeat(np.arange(len(counts)), counts)
+    data = np.arange(len(labels))
+    train, test, y_train, y_test = train_test_split(data, labels, test_size=ratio, stratify=True)
+    assert len(test) == int(np.ceil(len(data) * ratio))
+    assert set(y_train) == set(y_test) == set(labels)
+    assert set(train).isdisjoint(test)
+    np.testing.assert_array_equal(np.sort(np.concatenate([train, test])), data)
+
+
+@pytest.mark.parametrize("stratify", [False, True])
+def test_split_seed_reproducibility(stratify):
+    """Cùng seed cho cùng kết quả; hai seed chọn sẵn cho cách chia khác nhau."""
+    data = np.arange(20)
+    labels = data % 2
+    first = train_test_split(data, labels, seed=42, stratify=stratify)
+    repeated = train_test_split(data, labels, seed=42, stratify=stratify)
+    different = train_test_split(data, labels, seed=43, stratify=stratify)
+    for actual, expected in zip(first, repeated):
+        np.testing.assert_array_equal(actual, expected)
+    assert set(first[1]) != set(different[1])
+
+
+def test_split_preserves_duplicate_sample_multiplicity():
+    """Hai dòng có cùng giá trị vẫn là hai mẫu và không được tự loại trùng."""
+    data = np.array([1, 1, 2, 2, 3, 3, 4, 4, 5, 5])
+    train, test = train_test_split(data)
+    np.testing.assert_array_equal(np.sort(np.concatenate([train, test])), data)
+
+
+@pytest.mark.parametrize("ratio", [0, 1, -0.1, 1.1, np.nan, np.inf, "0.2", True])
+def test_split_invalid_ratio(ratio):
+    """Tỉ lệ phải là số hữu hạn nằm hẳn giữa 0 và 1."""
+    with pytest.raises(ValueError, match="Tỉ lệ test"):
+        train_test_split(np.arange(10), test_size=ratio)
+
+
+@pytest.mark.parametrize("data", [[], [1], np.empty((2, 0))])
+def test_split_too_few_samples(data):
+    """Không chia dữ liệu rỗng hoặc chỉ có một mẫu."""
+    with pytest.raises(ValueError, match="quá ít mẫu"):
+        train_test_split(data)
+
+
+def test_split_ratio_leaves_no_train():
+    """Hai mẫu với test 90% không thể giữ mẫu train sau khi làm tròn."""
+    with pytest.raises(ValueError, match="tập train"):
+        train_test_split([1, 2], test_size=0.9)
+
+
+def test_stratified_singleton_class():
+    """Lớp có một mẫu không thể xuất hiện trong cả hai tập."""
+    with pytest.raises(ValueError, match="Lớp có quá ít mẫu"):
+        train_test_split(np.arange(10), [0] * 9 + [1], stratify=True)
+
+
+@pytest.mark.parametrize("ratio", [0.1, 0.9])
+def test_stratified_partition_too_small(ratio):
+    """Hai lớp cần ít nhất hai mẫu trong mỗi tập để giữ đủ lớp."""
+    with pytest.raises(ValueError, match="mỗi lớp xuất hiện"):
+        train_test_split(np.arange(10), [0] * 5 + [1] * 5, test_size=ratio, stratify=True)
+
+
+def test_stratified_requires_labels():
+    """Phải có nhãn mới biết lớp để chia phân tầng."""
+    with pytest.raises(ValueError, match="Cần truyền nhãn"):
+        train_test_split(np.arange(10), stratify=True)
+
+
+@pytest.mark.parametrize("labels", [[0, 1], [[0]] * 10, [np.nan] * 10, [None] * 10, [""] * 10])
+def test_split_invalid_labels(labels):
+    """Nhãn phải đủ mẫu, một chiều và không thiếu giá trị."""
+    with pytest.raises(ValueError, match="Nhãn"):
+        train_test_split(np.arange(10), labels)
+
+
+@pytest.mark.parametrize("seed", [-1, 1.5, True])
+def test_split_invalid_seed(seed):
+    """Báo lỗi tiếng Việt khi seed không phải số nguyên không âm."""
+    with pytest.raises(ValueError, match="Seed"):
+        train_test_split(np.arange(10), seed=seed)

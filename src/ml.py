@@ -1,4 +1,4 @@
-"""Chuẩn hóa bằng NumPy, chỉ học tham số từ dữ liệu huấn luyện."""
+"""Chuẩn hóa và chia dữ liệu bằng NumPy để huấn luyện, đánh giá riêng biệt."""
 
 import numpy as np
 
@@ -65,3 +65,94 @@ def transform_zscore(data, mean, std):
     if not np.isfinite(result).all():
         raise ValueError("Dữ liệu có độ lớn vượt khả năng chuẩn hóa.")
     return result.reshape(original_shape)
+
+
+def train_test_split(data, labels=None, *, test_size=0.2, seed=42, stratify=False):
+    """Chia mẫu để đánh giá trên dữ liệu chưa dùng huấn luyện, có thể phân tầng.
+
+    Số mẫu test làm tròn lên bằng ceil(n * test_size); hai tập đều phải có mẫu.
+    Khi stratify=True, cần labels 1D, mỗi lớp có ít nhất 2 mẫu và xuất hiện
+    trong cả hai tập. Phân bổ test gần tỉ lệ lớp nhất trong các giới hạn này.
+    Trả (train, test) khi không có nhãn; nếu có nhãn, trả thêm
+    (labels_train, labels_test). Dữ liệu và nhãn giữ đúng cặp, không sửa đầu vào.
+    Seed nguyên không âm giúp tái lập; các seed khác có thể trùng cách chia
+    khi số cách chia hữu hạn, đặc biệt với dữ liệu rất nhỏ.
+    """
+    if (isinstance(test_size, (bool, np.bool_))
+            or not isinstance(test_size, (int, float, np.integer, np.floating))
+            or not np.isfinite(test_size) or not 0 < test_size < 1):
+        raise ValueError("Tỉ lệ test phải là số nằm trong khoảng 0 đến 1, không gồm hai đầu mút.")
+    if (isinstance(seed, (bool, np.bool_))
+            or not isinstance(seed, (int, np.integer)) or seed < 0):
+        raise ValueError("Seed phải là số nguyên không âm.")
+    if not isinstance(stratify, (bool, np.bool_)):
+        raise ValueError("Tùy chọn phân tầng stratify phải là True hoặc False.")
+    try:
+        values = np.asarray(data)
+    except (TypeError, ValueError) as error:
+        raise ValueError("Dữ liệu phải là mảng có các hàng cùng độ dài.") from error
+    if values.ndim not in (1, 2):
+        raise ValueError("Dữ liệu phải là mảng một chiều hoặc hai chiều.")
+    if values.size == 0 or len(values) < 2:
+        raise ValueError("Dữ liệu quá ít mẫu; cần ít nhất 2 mẫu để chia train/test.")
+    n_samples = len(values)
+    n_test = int(np.ceil(n_samples * test_size))
+    n_train = n_samples - n_test
+    if n_train < 1:
+        raise ValueError("Dữ liệu quá ít mẫu với tỉ lệ test này; tập train phải có ít nhất 1 mẫu.")
+
+    targets = None
+    if labels is not None:
+        try:
+            targets = np.asarray(labels)
+        except (TypeError, ValueError) as error:
+            raise ValueError("Nhãn phải là mảng một chiều hợp lệ.") from error
+        if targets.ndim != 1 or len(targets) != n_samples:
+            raise ValueError("Nhãn phải là mảng một chiều có số mẫu bằng dữ liệu.")
+        if targets.dtype.kind not in "biufUS":
+            raise ValueError("Nhãn phải là số hoặc chuỗi, không chứa giá trị thiếu.")
+        if targets.dtype.kind in "iuf" and not np.isfinite(targets).all():
+            raise ValueError("Nhãn không được chứa NaN hoặc vô hạn.")
+        if targets.dtype.kind in "US" and (np.char.strip(targets.astype(str)) == "").any():
+            raise ValueError("Nhãn không được chứa chuỗi rỗng.")
+    if stratify and targets is None:
+        raise ValueError("Cần truyền nhãn để chia phân tầng.")
+
+    rng = np.random.default_rng(seed)
+    if not stratify:
+        shuffled = rng.permutation(n_samples)
+        test_indices, train_indices = shuffled[:n_test], shuffled[n_test:]
+    else:
+        classes, inverse, counts = np.unique(targets, return_inverse=True, return_counts=True)
+        if (counts < 2).any():
+            rare = classes[counts < 2].tolist()
+            raise ValueError(f"Lớp có quá ít mẫu để chia phân tầng (cần ít nhất 2): {rare}.")
+        if min(n_train, n_test) < len(classes):
+            raise ValueError("Dữ liệu quá ít mẫu với tỉ lệ test này để mỗi lớp xuất hiện ở cả train và test.")
+
+        quotas = counts * (n_test / n_samples)
+        allocation = np.clip(np.floor(quotas).astype(int), 1, counts - 1)
+        # Điều chỉnh làm tròn để giữ chính xác tổng số mẫu test và mỗi lớp ở cả hai tập.
+        while allocation.sum() < n_test:
+            candidates = np.flatnonzero(allocation < counts - 1)
+            gaps = quotas[candidates] - allocation[candidates]
+            chosen = rng.choice(candidates[gaps == gaps.max()])
+            allocation[chosen] += 1
+        while allocation.sum() > n_test:
+            candidates = np.flatnonzero(allocation > 1)
+            excess = allocation[candidates] - quotas[candidates]
+            chosen = rng.choice(candidates[excess == excess.max()])
+            allocation[chosen] -= 1
+
+        train_parts, test_parts = [], []
+        for class_index, test_count in enumerate(allocation):
+            indices = rng.permutation(np.flatnonzero(inverse == class_index))
+            test_parts.append(indices[:test_count])
+            train_parts.append(indices[test_count:])
+        train_indices = rng.permutation(np.concatenate(train_parts))
+        test_indices = rng.permutation(np.concatenate(test_parts))
+
+    result = (values[train_indices], values[test_indices])
+    if targets is not None:
+        result += (targets[train_indices], targets[test_indices])
+    return result
