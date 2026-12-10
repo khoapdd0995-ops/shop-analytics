@@ -58,6 +58,9 @@ def test_association_rules_hand_calculated(orders):
     assert (c_to_a.support, c_to_a.confidence, c_to_a.lift) == pytest.approx((0.6, 1, 1.25))
     assert (a_to_b.confidence, a_to_b.lift) == pytest.approx((0.75, 0.9375))
     assert (b_to_c.confidence, b_to_c.lift) == pytest.approx((0.5, 5 / 6))
+    assert (c_to_a.rule_count, c_to_a.antecedent_count) == (3, 3)
+    assert (a_to_b.rule_count, a_to_b.antecedent_count) == (3, 4)
+    assert (b_to_c.rule_count, b_to_c.antecedent_count) == (2, 4)
     assert len(rules) == 12  # Ba cặp x hai hướng và một bộ ba x sáu cách chia.
     for row in rules.itertuples():
         assert row.antecedents and row.consequents
@@ -99,14 +102,15 @@ def test_high_support_returns_empty_table(orders):
     assert frequent.empty and frequent.columns.tolist() == ["itemsets", "count", "support"]
     rules = association_rules(frequent)
     assert rules.empty
-    assert rules.columns.tolist() == ["antecedents", "consequents", "support", "confidence", "lift"]
+    assert rules.columns.tolist() == ["antecedents", "consequents", "support", "confidence", "lift",
+                                      "rule_count", "antecedent_count"]
 
 
 def test_no_frequent_pair_returns_empty_rules():
     """Hai món không mua cùng nhau thì chỉ có tập một món, không có luật."""
     frequent = apriori(np.array([[True, False], [False, True]]), min_support=0.5)
     rules = association_rules(frequent)
-    assert rules.empty and len(rules.columns) == 5
+    assert rules.empty and len(rules.columns) == 7
 
 
 def test_high_confidence_returns_empty_rules():
@@ -201,6 +205,7 @@ def test_rules_for_product_rounds_only_sort_key():
         "consequents": [frozenset("B"), frozenset("C")],
         "support": [0.2, 0.3], "confidence": [0.5, 0.75],
         "lift": [1.25000000001, 1.25],
+        "rule_count": [2, 3], "antecedent_count": [4, 4],
     }, index=[7, 7])
     result = rules_for_product(rules, "A")
     assert result.consequents.tolist() == [frozenset("C"), frozenset("B")]

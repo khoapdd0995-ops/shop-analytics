@@ -6,10 +6,14 @@ from pathlib import Path
 import unicodedata
 
 import streamlit as st
+import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 
-from src.data import clean_orders, read_orders, validate_columns
+from src.data import clean_orders, data_quality_report, read_orders, validate_columns
+from src.stats import (
+    describe_numeric, detect_outliers_iqr, frequency_table, histogram_values, mode_of,
+)
 from src.rfm import calculate_rfm, choose_k, kmeans, normalize_rfm, summarize_clusters
 from src.rules import (
     apriori, association_rules, build_baskets, format_itemset, rules_for_product,
@@ -26,7 +30,7 @@ ROLES = {
 }
 RESULT_KEYS = (
     "clean_data", "cleaning_stats", "column_mapping", "cleaning_options",
-    "source_name", "rows_before", "cleaning_signature",
+    "source_name", "rows_before", "cleaning_signature", "raw_data",
 )
 # Màu gắn với mã cụm, không phụ thuộc thứ tự xuất hiện hay tên nhóm người dùng đặt.
 CLUSTER_COLORS = {
@@ -97,6 +101,76 @@ def clear_clean_data():
     st.session_state.pop("rfm_snapshot_date", None)
     clear_association_results()
     st.session_state.pop("rules_product_column", None)
+
+
+def render_overview():
+    """Gọi thống kê trong src để người dùng hiểu dữ liệu trước khi khai thác."""
+    st.divider()
+    st.header("Tổng quan dữ liệu")
+    if "clean_data" not in st.session_state or st.session_state["clean_data"].empty:
+        st.info("Hãy chọn cột và bấm Làm sạch dữ liệu để xem tổng quan dữ liệu.")
+        return
+    clean = st.session_state["clean_data"]
+    mapping = st.session_state["column_mapping"]
+    total_col = st.session_state["cleaning_options"]["total_col"]
+    st.subheader("Chất lượng dữ liệu gốc")
+    quality, duplicates = data_quality_report(st.session_state["raw_data"])
+    st.dataframe(quality.rename(columns={
+        "column": "Cột", "missing": "Số giá trị thiếu", "missing_ratio": "Tỉ lệ thiếu",
+    }).style.format({"Tỉ lệ thiếu": "{:.2%}"}), hide_index=True)
+    st.metric("Số dòng trùng hoàn toàn trong dữ liệu gốc", duplicates)
+    st.subheader("Thống kê mô tả")
+    quantities = {
+        "Số lượng": clean[mapping["quantity_col"]],
+        "Đơn giá": clean[mapping["price_col"]],
+        "Thành tiền mỗi dòng": clean[total_col],
+    }
+    descriptions = {}
+    for label, values in quantities.items():
+        description = describe_numeric(values)
+        descriptions[label] = pd.concat([
+            description, detect_outliers_iqr(values).add_prefix("iqr_"),
+        ])
+        if description["mean"] > 2 * description["median"]:
+            st.info(f"{label}: trung bình bị kéo lên bởi giá trị lớn, nên đọc thêm trung vị để hiểu mức điển hình.")
+    st.dataframe(pd.DataFrame(descriptions).T.rename_axis("Đại lượng"))
+    st.caption("n: số hợp lệ; missing: số thiếu; trimmed_mean: trung bình bỏ một giá trị mỗi đầu; std: độ lệch chuẩn mẫu; p25/p75: phân vị; iqr_total/ratio: số và tỉ lệ ngoại lệ.")
+    st.caption("Ví dụ chi tiêu 60, 70, 10000: trung bình bị kéo lên bởi 10000, còn trung vị vẫn là 70.")
+    try:
+        rfm = calculate_rfm(
+            clean, customer_col=mapping["customer_col"], order_col=mapping["order_col"],
+            date_col=mapping["date_col"], total_col=total_col,
+        )
+        quantities.update({
+            "Tổng chi tiêu mỗi khách": rfm["Monetary"],
+            "Số đơn mỗi khách": rfm["Frequency"],
+            "Số ngày từ lần mua cuối mỗi khách": rfm["Recency"],
+        })
+        st.caption(f"RFM tính đến ngày {rfm.attrs['snapshot_date'].date()} (ngày mua cuối cộng một ngày).")
+    except ValueError as error:
+        st.warning(str(error))
+    measure = st.selectbox("Đại lượng histogram", list(quantities))
+    log = st.checkbox("Thang log", value=False)
+    values, removed = histogram_values(quantities[measure], log=log)
+    if log:
+        st.caption(f"Đang biểu diễn log10; đã loại {removed} giá trị nhỏ hơn hoặc bằng 0.")
+    if len(values):
+        st.plotly_chart(px.histogram(
+            x=values, labels={"x": f"log10({measure})" if log else measure,
+                              "y": "Số lần"}, title=f"Phân bố {measure}",
+        ), use_container_width=True)
+    else:
+        st.info("Không có giá trị phù hợp để vẽ histogram.")
+    st.subheader("Sản phẩm bán chạy")
+    product_col = st.selectbox(
+        "Cột sản phẩm trong tổng quan", list(clean.columns),
+        index=list(clean.columns).index(mapping["product_col"]),
+    )
+    st.dataframe(frequency_table(clean[product_col], top=10).rename(columns={
+        "value": "Sản phẩm", "count": "Số lần", "percentage": "Phần trăm",
+    }).style.format({"Phần trăm": "{:.2f}"}), hide_index=True)
+    st.write(f"Sản phẩm xuất hiện nhiều nhất (mode): {mode_of(clean[product_col])}")
+    st.caption("Số lần là số dòng sản phẩm xuất hiện, không phải tổng số lượng bán.")
 
 
 def render_segmentation():
@@ -361,9 +435,14 @@ def render_association():
         return
 
     display = rules.copy()
+    if (rules["rule_count"] < 5).any():
+        st.warning("Có luật dựa trên rất ít đơn (dưới 5 đơn chứa cả hai vế), nên có thể chỉ là ngẫu nhiên.")
     display["antecedents"] = display["antecedents"].map(format_itemset)
     display["consequents"] = display["consequents"].map(format_itemset)
-    display = display.rename(columns={"antecedents": "Vế trái", "consequents": "Vế phải"})
+    display = display.rename(columns={
+        "antecedents": "Vế trái", "consequents": "Vế phải",
+        "rule_count": "Số đơn chứa cả hai vế", "antecedent_count": "Số đơn chứa vế trái",
+    })
     st.subheader("Các luật mua chung")
     st.dataframe(display.style.format({
         "support": "{:.3f}", "confidence": "{:.3f}", "lift": "{:.2f}",
@@ -479,7 +558,8 @@ def main():
         help="Phân biệt chữ hoa/thường. Để trống nếu không muốn lọc theo tiền tố.",
     )
     total_col = st.text_input("Tên cột thành tiền mới", value="line_total")
-    signature = (source_signature, tuple(mapping.items()), cancel_prefix, total_col)
+    drop_duplicates = st.checkbox("Bỏ dòng trùng hoàn toàn", value=True)
+    signature = (source_signature, tuple(mapping.items()), cancel_prefix, total_col, drop_duplicates)
     if st.session_state.get("cleaning_signature") != signature:
         clear_clean_data()
 
@@ -506,6 +586,7 @@ def main():
             with st.spinner("Đang làm sạch dữ liệu..."):
                 clean, stats = clean_orders(
                     data, **mapping, cancel_prefix=cancel_prefix, total_col=total_col,
+                    drop_duplicates=drop_duplicates,
                 )
         except Exception:
             clear_clean_data()
@@ -514,7 +595,9 @@ def main():
         st.session_state.update({
             "clean_data": clean, "cleaning_stats": stats,
             "column_mapping": mapping.copy(),
-            "cleaning_options": {"cancel_prefix": cancel_prefix, "total_col": total_col},
+            "cleaning_options": {"cancel_prefix": cancel_prefix, "total_col": total_col,
+                                 "drop_duplicates": drop_duplicates},
+            "raw_data": data,
             "source_name": source_name, "rows_before": len(data),
             "cleaning_signature": signature,
         })
@@ -546,6 +629,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+        render_overview()
         render_segmentation()
         render_association()
     except Exception:

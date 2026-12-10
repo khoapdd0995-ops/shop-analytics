@@ -56,7 +56,8 @@ def validate_columns(
 
 def clean_orders(
     data, *, order_col, customer_col, date_col, product_col, quantity_col,
-    price_col, total_col="line_total", cancel_prefix="C", date_format=None
+    price_col, total_col="line_total", cancel_prefix="C", date_format=None,
+    drop_duplicates=False
 ):
     """Loại dòng lỗi theo thứ tự, chỉ đếm mỗi dòng một lần để tổng dễ đối chiếu.
 
@@ -64,6 +65,7 @@ def clean_orders(
     đơn giá <= 0, đơn hủy. Truyền None hoặc chuỗi rỗng để tắt lọc đơn hủy.
     total_col cho phép đặt tên cột thành tiền; không ghi đè cột đã tồn tại.
     date_format cho phép chỉ rõ định dạng ngày khi dữ liệu có thể gây nhầm lẫn.
+    drop_duplicates chỉ bỏ dòng giống hoàn toàn trên dữ liệu gốc sau lọc lỗi.
     """
     validate_columns(
         data, order_col=order_col, customer_col=customer_col, date_col=date_col,
@@ -100,6 +102,21 @@ def clean_orders(
         removed = keep & invalid.fillna(False)
         statistics.append({"ly_do": reason, "so_dong_bo": int(removed.sum())})
         keep &= ~removed
+    duplicate = data.loc[keep].duplicated(keep="first").to_numpy()
     result = result.loc[keep].copy()
+    removed_duplicates = int(duplicate.sum()) if drop_duplicates else 0
+    if drop_duplicates:
+        result = result.iloc[~duplicate].copy()
+    statistics.append({"ly_do": "Dòng trùng hoàn toàn", "so_dong_bo": removed_duplicates})
     result[total_col] = result[quantity_col] * result[price_col]
     return result.reset_index(drop=True), pd.DataFrame(statistics)
+
+
+def data_quality_report(df):
+    """Đếm thiếu và dòng lặp trên bản gốc để người dùng thấy chất lượng đầu vào."""
+    missing = df.isna().sum()
+    table = pd.DataFrame({
+        "column": df.columns, "missing": missing.to_numpy(),
+        "missing_ratio": missing.to_numpy() / len(df) if len(df) else 0.0,
+    })
+    return table, int(df.duplicated(keep="first").sum())

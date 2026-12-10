@@ -13,7 +13,7 @@ Ngôn ngữ: Python. Thư viện được phép: pandas, numpy, plotly, streamli
 - Chỉ tạo và sửa file bên trong thư mục project này.
 - Không tạo file hoặc thư mục ở ngoài (ví dụ ổ C, thư mục home).
 - Làm đúng một việc mỗi lần, không tự ý làm thêm.
-- Tách code: src/data.py, src/ml.py, src/rfm.py, src/rules.py, src/churn.py; giao diện ở app.py.
+- Tách code: src/data.py, src/ml.py, src/rfm.py, src/rules.py, src/churn.py, src/stats.py (thống kê mô tả); giao diện ở app.py.
 - src/ml.py chứa các hàm dùng chung: chuẩn hóa dữ liệu, chia train/test và tính các độ đo đánh giá mô hình.
 - Không hard-code tên cột, người dùng tự chọn cột trong giao diện.
 - Hàm có docstring tiếng Việt ngắn, giải thích vì sao làm vậy.

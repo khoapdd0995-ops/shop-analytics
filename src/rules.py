@@ -7,7 +7,8 @@ import pandas as pd
 
 
 ITEMSET_COLUMNS = ["itemsets", "count", "support"]
-RULE_COLUMNS = ["antecedents", "consequents", "support", "confidence", "lift"]
+RULE_COLUMNS = ["antecedents", "consequents", "support", "confidence", "lift",
+                "rule_count", "antecedent_count"]
 
 
 def _validate_threshold(value, name):
@@ -126,9 +127,10 @@ def association_rules(frequent_itemsets, min_confidence=0.3):
     _validate_threshold(min_confidence, "min_confidence")
     if frequent_itemsets.empty:
         return pd.DataFrame(columns=RULE_COLUMNS)
-    if not {"itemsets", "support"}.issubset(frequent_itemsets.columns):
-        raise ValueError("Thiếu cột itemsets hoặc support trong bảng tập phổ biến.")
+    if not {"itemsets", "support", "count"}.issubset(frequent_itemsets.columns):
+        raise ValueError("Thiếu cột itemsets, support hoặc count trong bảng tập phổ biến.")
     supports = {}
+    counts = {}
     for row in frequent_itemsets.itertuples(index=False):
         if not isinstance(row.itemsets, (set, frozenset, list, tuple)) or not row.itemsets:
             raise ValueError("Tập sản phẩm phải là tập không rỗng.")
@@ -137,6 +139,7 @@ def association_rules(frequent_itemsets, min_confidence=0.3):
         if itemset in supports:
             raise ValueError("Bảng tập phổ biến có tập sản phẩm bị trùng.")
         supports[itemset] = float(row.support)
+        counts[itemset] = int(row.count)
     rows = []
     for itemset, support in supports.items():
         if len(itemset) < 2 or support == 0:
@@ -157,6 +160,8 @@ def association_rules(frequent_itemsets, min_confidence=0.3):
                         "antecedents": antecedent, "consequents": consequent,
                         "support": support, "confidence": confidence,
                         "lift": confidence / right_support,
+                        "rule_count": counts[itemset],
+                        "antecedent_count": counts[antecedent],
                     })
     return pd.DataFrame(rows, columns=RULE_COLUMNS).sort_values(
         ["lift", "confidence"], ascending=[False, False], kind="stable"

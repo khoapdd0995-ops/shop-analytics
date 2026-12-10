@@ -5,7 +5,7 @@ from io import BytesIO
 import pandas as pd
 import pytest
 
-from src.data import clean_orders, read_orders, validate_columns
+from src.data import clean_orders, data_quality_report, read_orders, validate_columns
 
 
 @pytest.fixture
@@ -96,7 +96,7 @@ def test_clean_errors_and_counts(small_data, columns):
     assert stats.set_index("ly_do")["so_dong_bo"].to_dict() == {
         "Thiếu mã khách": 3, "Ngày không hợp lệ": 1,
         "Số không hợp lệ": 2, "Số lượng không dương": 2,
-        "Đơn giá không dương": 1, "Đơn hủy": 1,
+        "Đơn giá không dương": 1, "Đơn hủy": 1, "Dòng trùng hoàn toàn": 0,
     }
     assert stats["so_dong_bo"].sum() + len(clean) == len(data)
     pd.testing.assert_frame_equal(data, before)
@@ -156,3 +156,42 @@ def test_explicit_date_format(small_data, columns):
     data = small_data.assign(ngay=["01/02/2025", "03/04/2025"])
     clean, _ = clean_orders(data, date_format="%d/%m/%Y", **columns)
     assert clean["ngay"].dt.strftime("%Y-%m-%d").tolist() == ["2025-02-01", "2025-04-03"]
+
+
+def test_data_quality_report():
+    """Bốn dòng có y thiếu 1/4 và một dòng lặp, không tính lần đầu."""
+    data = pd.DataFrame({"x": ["A", "A", "B", "C"], "y": [1, 1, None, 3]})
+    table, duplicates = data_quality_report(data)
+    assert duplicates == 1
+    assert table["column"].tolist() == ["x", "y"]
+    assert table["missing"].tolist() == [0, 1]
+    assert table["missing_ratio"].tolist() == [0, 0.25]
+    empty, duplicates = data_quality_report(data.iloc[:0])
+    assert duplicates == 0 and empty["missing_ratio"].tolist() == [0, 0]
+
+
+@pytest.mark.parametrize("drop,expected", [(True, 4), (False, 5)])
+def test_drop_duplicates(small_data, columns, drop, expected):
+    """Năm dòng, một dòng lặp đầu tiên; giữ thứ tự và tổng lý do bỏ."""
+    data = pd.concat([small_data, small_data.assign(don=["003", "004"]),
+                      small_data.iloc[[0]]], ignore_index=True)
+    before = data.copy(deep=True)
+    clean, stats = clean_orders(data, drop_duplicates=drop, **columns)
+    assert len(clean) == expected
+    assert stats.iloc[-1].to_dict() == {"ly_do": "Dòng trùng hoàn toàn", "so_dong_bo": 5-expected}
+    assert stats["so_dong_bo"].sum() + len(clean) == 5
+    assert clean.iloc[0]["don"] == "001"
+    pd.testing.assert_frame_equal(data, before)
+
+
+def test_duplicates_use_all_original_columns(small_data, columns):
+    """Khác cột phụ hoặc kiểu số gốc thì không được xem là dòng trùng hoàn toàn."""
+    data = pd.concat([small_data.iloc[[0]]] * 5, ignore_index=True)
+    data["ghi_chu"] = ["A", "A", "B", "A", "A"]
+    data.loc[3, "sl"] = "2.0"
+    data.loc[4, "ngay"] = "bad"
+    data.index = [7] * 5
+    clean, stats = clean_orders(data, drop_duplicates=True, **columns)
+    assert len(clean) == 3
+    assert stats.set_index("ly_do")["so_dong_bo"]["Dòng trùng hoàn toàn"] == 1
+    assert stats["so_dong_bo"].sum() == 2
