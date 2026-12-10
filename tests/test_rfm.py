@@ -5,7 +5,7 @@ import pandas as pd
 import pytest
 
 from src.rfm import (
-    calculate_rfm, choose_k, kmeans, silhouette_samples, silhouette_score, summarize_clusters,
+    calculate_rfm, choose_k, kmeans, normalize_rfm, silhouette_samples, silhouette_score, summarize_clusters,
 )
 
 
@@ -424,3 +424,19 @@ def test_summarize_clusters_missing_label(clustered_rfm):
     """Không âm thầm bỏ khách thiếu nhãn khỏi mẫu số phần trăm."""
     with pytest.raises(ValueError, match="không được thiếu nhãn"):
         summarize_clusters(clustered_rfm.assign(cluster=[0, 0, 1, None]))
+
+
+@pytest.mark.parametrize("method,expected", [
+    ("minmax", [[0, 0, 0], [0.5, 0.5, 0.5], [1, 1, 1]]),
+    ("zscore", [[-np.sqrt(1.5)] * 3, [0] * 3, [np.sqrt(1.5)] * 3]),
+])
+def test_normalize_rfm_methods(method, expected):
+    """RFM chuẩn hóa đúng theo phương pháp chọn nhưng bảng gốc không thay đổi."""
+    rfm = pd.DataFrame({"Recency": [10, 20, 30], "Frequency": [1, 2, 3], "Monetary": [100, 300, 500]})
+    before = rfm.copy(deep=True)
+    actual, params = normalize_rfm(rfm, method=method)
+    np.testing.assert_allclose(actual, expected)
+    assert isinstance(params, dict)
+    pd.testing.assert_frame_equal(rfm, before)
+    if method == "minmax":
+        np.testing.assert_allclose(normalize_rfm(rfm)[0], expected)

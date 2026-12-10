@@ -3,7 +3,11 @@
 import numpy as np
 import pandas as pd
 
-from src.ml import _label_vector, fit_zscore, transform_zscore
+from src.ml import _label_vector, fit_scaler, transform_scaler, _validate_scaler_method
+
+
+# Phân biệt standardize không được truyền và standardize=True được truyền rõ ràng.
+_STANDARDIZE_UNSET = object()
 
 
 def _validate_horizon(horizon_days):
@@ -504,11 +508,18 @@ class KNNClassifier:
     Khoảng cách được xử lý theo khối, không lặp Python trên từng cặp khách.
     """
 
-    def __init__(self, k=5, weights="uniform", standardize=True, chunk_size=500):
-        """Đặt số khách láng giềng, cách bỏ phiếu và giới hạn khối khoảng cách."""
+    def __init__(self, k=5, weights="uniform", standardize=_STANDARDIZE_UNSET,
+                 chunk_size=500, *, normalization=None):
+        """Chọn chuẩn hóa mới hoặc giữ cách cũ: standardize mặc định tương đương True.
+
+        Khi truyền normalization mà bỏ standardize, dùng normalization.
+        Nếu truyền rõ cả hai thì True chỉ khớp zscore, False chỉ khớp none.
+        """
         self.k = k
         self.weights = weights
-        self.standardize = standardize
+        self._standardize_explicit = standardize is not _STANDARDIZE_UNSET
+        self.standardize = True if not self._standardize_explicit else standardize
+        self.normalization = normalization
         self.chunk_size = chunk_size
         self._is_fitted = False
         self._validate_parameters()
@@ -520,6 +531,11 @@ class KNNClassifier:
             raise ValueError("weights phải là 'uniform' hoặc 'distance'.")
         if not isinstance(self.standardize, (bool, np.bool_)):
             raise ValueError("standardize phải là True hoặc False.")
+        if self.normalization is not None:
+            _validate_scaler_method(self.normalization)
+            legacy_method = "zscore" if self.standardize else "none"
+            if self._standardize_explicit and self.normalization != legacy_method:
+                raise ValueError("Mâu thuẫn giữa standardize và normalization: True chỉ khớp 'zscore', False chỉ khớp 'none'.")
         if (isinstance(self.chunk_size, (bool, np.bool_))
                 or not isinstance(self.chunk_size, (int, np.integer)) or self.chunk_size < 1):
             raise ValueError("chunk_size phải là số nguyên lớn hơn hoặc bằng 1.")
@@ -533,7 +549,7 @@ class KNNClassifier:
             raise ValueError(f"{name} không được lớn hơn số mẫu train ({n_train}).")
 
     def fit(self, X, y):
-        """Lưu khách train và tham số z-score của train, không học từ tập test."""
+        """Lưu khách train và tham số scaler của train, không học từ tập test."""
         self._is_fitted = False
         self._validate_parameters()
         values = _tree_features(X)
@@ -546,13 +562,15 @@ class KNNClassifier:
         self.n_features_in_ = values.shape[1]
         self.classes_, self._encoded_labels = np.unique(labels, return_inverse=True)
         self.y_train_ = labels.copy()
-        self.standardize_ = bool(self.standardize)
+        self.normalization_ = (self.normalization if self.normalization is not None
+                               else "zscore" if self.standardize else "none")
+        self.standardize_ = self.normalization_ != "none"
+        self.scaler_params_ = fit_scaler(values, self.normalization_)
+        self.X_train_ = transform_scaler(values, self.scaler_params_, self.normalization_)
+        # Giữ các thuộc tính z-score cũ cho mã gọi/test đã có.
         self.mean_, self.std_ = None, None
-        if self.standardize_:
-            self.mean_, self.std_ = fit_zscore(values)
-            self.X_train_ = transform_zscore(values, self.mean_, self.std_)
-        else:
-            self.X_train_ = values.copy()
+        if self.normalization_ == "zscore":
+            self.mean_, self.std_ = self.scaler_params_["mean"], self.scaler_params_["std"]
         self._is_fitted = True
         return self
 
@@ -580,8 +598,7 @@ class KNNClassifier:
         values = _tree_features(X)
         if values.shape[1] != self.n_features_in_:
             raise ValueError("Số cột của X khi dự đoán phải bằng số đặc trưng lúc huấn luyện.")
-        if self.standardize_:
-            values = transform_zscore(values, self.mean_, self.std_)
+        values = transform_scaler(values, self.scaler_params_, self.normalization_)
         distances = np.empty((len(values), count), dtype=float)
         indices = np.empty((len(values), count), dtype=int)
         for start in range(0, len(values), self.chunk_size):

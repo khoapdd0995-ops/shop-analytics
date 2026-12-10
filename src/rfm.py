@@ -3,6 +3,8 @@
 import numpy as np
 import pandas as pd
 
+from src.ml import fit_scaler, transform_scaler
+
 
 def calculate_rfm(
     data, *, customer_col, order_col, date_col, total_col, snapshot_date=None
@@ -58,6 +60,21 @@ def calculate_rfm(
     })
     result.attrs["snapshot_date"] = cutoff
     return result
+
+
+def normalize_rfm(rfm, method="minmax"):
+    """Chuẩn hóa ba cột RFM cho khoảng cách gom khách, trả (mảng, tham số).
+
+    Mặc định min-max đưa cột tiền và số đơn về [0,1], nhưng nhạy với ngoại lệ.
+    Z-score đưa cột về trung bình 0. Không thay đổi bảng RFM theo thang gốc.
+    """
+    columns = ["Recency", "Frequency", "Monetary"]
+    missing = [column for column in columns if column not in rfm.columns]
+    if missing:
+        raise ValueError("Thiếu cột RFM cần chuẩn hóa: " + ", ".join(missing))
+    values = rfm.loc[:, columns].to_numpy()
+    params = fit_scaler(values, method)
+    return transform_scaler(values, params, method), params
 
 
 def _kmeans_array(data, name):

@@ -4,8 +4,8 @@ import numpy as np
 import pytest
 
 from src.ml import (
-    classification_metrics, confusion_matrix, fit_zscore,
-    train_test_split, transform_zscore,
+    classification_metrics, confusion_matrix, fit_minmax, fit_scaler, fit_zscore,
+    train_test_split, transform_minmax, transform_scaler, transform_zscore,
 )
 
 
@@ -20,6 +20,84 @@ def test_population_mean_std_and_zscores():
     np.testing.assert_allclose(result[:, 0], [-np.sqrt(1.5), 0, np.sqrt(1.5)])
     np.testing.assert_allclose(result.mean(axis=0), [0], atol=1e-12)
     np.testing.assert_allclose(result.std(axis=0, ddof=0), [1])
+
+
+def test_minmax_hand_calculated():
+    """Min-max ví dụ bài giảng: hai ô được tính đúng trực tiếp theo công thức."""
+    X = np.array([[30, 0.8, 90], [32, 0.5, 80], [24, 0.3, 95]])
+    original = X.copy()
+    params = fit_minmax(X)
+    np.testing.assert_allclose(params["min"], [24, 0.3, 80])
+    np.testing.assert_allclose(params["max"], [32, 0.8, 95])
+    np.testing.assert_allclose(transform_minmax(X, params), [
+        [0.75, 1, 2 / 3], [1, 0.4, 0], [0, 0, 1],
+    ])
+    np.testing.assert_array_equal(X, original)
+
+
+def test_minmax_constant_columns_and_no_clipping():
+    """Cột train hằng luôn 0, còn cột khác được phép vượt khoảng 0 đến 1."""
+    params = fit_minmax([[4, 0], [4, 10]])
+    with np.errstate(divide="raise", invalid="raise"):
+        np.testing.assert_allclose(transform_minmax([[4, 0], [4, 10]], params), [[0, 0], [0, 1]])
+        np.testing.assert_allclose(transform_minmax([[99, 5], [-5, 20], [4, -10]], params), [
+            [0, 0.5], [0, 2], [0, -1],
+        ])
+
+
+def test_minmax_train_parameters_on_test():
+    """Train 0,10: test 5,20,-10 lần lượt thành 0.5,2,-1, không cắt giá trị."""
+    params = fit_minmax([[0], [10]])
+    np.testing.assert_allclose(transform_minmax([[5], [20], [-10]], params), [[0.5], [2], [-1]])
+
+
+def test_minmax_one_dimensional_shape():
+    """Mảng 1D là một đặc trưng, giữ hình dạng như z-score cũ."""
+    params = fit_minmax([1, 2, 3])
+    np.testing.assert_allclose(transform_minmax([1, 2, 3], params), [0, 0.5, 1])
+
+
+@pytest.mark.parametrize("method", ["minmax", "zscore", "none"])
+def test_scaler_dispatch_and_float_output(method):
+    """Bộ chọn dùng đúng phương pháp; none giữ nguyên số và chỉ chuyển float."""
+    X, query = np.array([[0, 2], [10, 6]]), np.array([[5, 10]])
+    params = fit_scaler(X, method)
+    result = transform_scaler(query, params, method)
+    expected = {"minmax": [[0.5, 2]], "zscore": [[0, 3]], "none": [[5, 10]]}
+    np.testing.assert_allclose(result, expected[method])
+    assert result.dtype.kind == "f"
+    np.testing.assert_array_equal(query, [[5, 10]])
+
+
+@pytest.mark.parametrize("method", ["minmax", "zscore", "none"])
+@pytest.mark.parametrize("bad,message", [
+    ([], "mảng rỗng"), ([["bad"]], "số thực"),
+    ([[None]], "số thực"), ([[np.nan]], "số hữu hạn"),
+])
+def test_scaler_invalid_input(method, bad, message):
+    """Cả ba phương pháp cùng chặn mảng rỗng, không phải số và thiếu dữ liệu."""
+    with pytest.raises(ValueError, match=message):
+        fit_scaler(bad, method)
+    params = fit_scaler([[0], [1]], method)
+    with pytest.raises(ValueError, match=message):
+        transform_scaler(bad, params, method)
+
+
+@pytest.mark.parametrize("method", ["minmax", "zscore", "none"])
+def test_scaler_wrong_feature_count(method):
+    """Test phải có đúng số cột đã dùng để tính tham số train."""
+    params = fit_scaler([[0, 1], [2, 3]], method)
+    with pytest.raises(ValueError, match="Số cột"):
+        transform_scaler([[5]], params, method)
+
+
+@pytest.mark.parametrize("method", ["other", None, ["minmax"]])
+def test_scaler_invalid_method(method):
+    """Thông báo phải nêu đủ ba giá trị phương pháp hợp lệ."""
+    with pytest.raises(ValueError, match="'minmax', 'zscore' hoặc 'none'"):
+        fit_scaler([[1]], method)
+    with pytest.raises(ValueError, match="'minmax', 'zscore' hoặc 'none'"):
+        transform_scaler([[1]], {}, method)
 
 
 def test_multiple_columns_and_unchanged_inputs():

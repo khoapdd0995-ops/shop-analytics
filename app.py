@@ -10,8 +10,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 
 from src.data import clean_orders, read_orders, validate_columns
-from src.ml import fit_zscore, transform_zscore
-from src.rfm import calculate_rfm, choose_k, kmeans, summarize_clusters
+from src.rfm import calculate_rfm, choose_k, kmeans, normalize_rfm, summarize_clusters
 from src.rules import (
     apriori, association_rules, build_baskets, format_itemset, rules_for_product,
 )
@@ -43,8 +42,8 @@ def load_data(content, file_type):
 
 
 @st.cache_data(show_spinner=False, max_entries=5)
-def cached_choose_k(normalized, k_max, seed=42):
-    """Giữ kết quả thử k để đổi tên nhóm không phải chạy lại nhiều mô hình."""
+def cached_choose_k(normalized, k_max, seed=42, method="minmax"):
+    """Cache gồm cả phương pháp để đổi chuẩn hóa luôn tạo lần so sánh mới."""
     return choose_k(normalized, k_min=2, k_max=k_max, seed=seed)
 
 
@@ -141,10 +140,15 @@ def render_segmentation():
         clear_segmentation()
         st.warning(f"Chỉ có {n_customers} khách. Cần ít nhất 3 khách để đánh giá và phân khúc; hãy bổ sung dữ liệu rồi làm sạch lại.")
         return
+    normalization_names = {"minmax": "Min-max", "zscore": "Z-score"}
+    method = st.selectbox(
+        "Phương pháp chuẩn hóa", ["minmax", "zscore"],
+        format_func=normalization_names.get, key="rfm_normalization",
+        on_change=clear_segmentation,
+    )
+    st.caption("Min-max đưa mỗi cột về khoảng 0 đến 1 và nhạy với ngoại lệ; Z-score đưa mỗi cột về trung bình 0.")
     try:
-        values = rfm[["Recency", "Frequency", "Monetary"]].to_numpy()
-        mean, std = fit_zscore(values)
-        normalized = transform_zscore(values, mean, std)
+        normalized, scaler_params = normalize_rfm(rfm, method=method)
     except ValueError as error:
         clear_segmentation()
         st.error(str(error))
@@ -156,7 +160,7 @@ def render_segmentation():
         st.info(f"Có {n_customers} khách nên chỉ thử k từ 2 đến {k_max}; silhouette cần số cụm nhỏ hơn số khách.")
     try:
         with st.spinner("Đang so sánh silhouette và inertia..."):
-            comparison, suggested = cached_choose_k(normalized, k_max, seed=42)
+            comparison, suggested = cached_choose_k(normalized, k_max, seed=42, method=method)
         st.dataframe(comparison, hide_index=True)
         figure = go.Figure()
         figure.add_trace(go.Scatter(
@@ -184,7 +188,7 @@ def render_segmentation():
         st.warning("Chưa so sánh được số cụm. Bạn vẫn có thể chọn k và thử phân cụm bên dưới.")
 
     k = st.number_input("Số cụm k", min_value=2, max_value=8, value=3, step=1)
-    signature = (st.session_state["cleaning_signature"], cutoff.isoformat(), k)
+    signature = (st.session_state["cleaning_signature"], cutoff.isoformat(), k, method)
     if st.session_state.get("segmentation_signature") != signature:
         clear_segmentation()
     enough_customers = n_customers >= k
@@ -200,7 +204,7 @@ def render_segmentation():
             st.session_state["segmentation_result"] = {
                 "customers": customers, "summary": summary,
                 "centroids": centroids, "inertia": inertia, "iterations": iterations,
-                "mean": mean, "std": std, "k": k, "seed": 42,
+                "scaler_params": scaler_params, "normalization": method, "k": k, "seed": 42,
                 "snapshot_date": cutoff,
             }
             st.session_state["segmentation_signature"] = signature

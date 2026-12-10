@@ -8,7 +8,10 @@ from src.churn import (
     DecisionTree, KNNClassifier, RandomForest, bootstrap_indices, build_churn_dataset,
     default_cutoff, gini_impurity, majority_vote,
 )
-from src.ml import classification_metrics, confusion_matrix, fit_zscore, transform_zscore
+from src.ml import (
+    classification_metrics, confusion_matrix, fit_minmax, fit_zscore,
+    transform_minmax, transform_zscore,
+)
 
 
 @pytest.fixture
@@ -714,3 +717,59 @@ def test_knn_keeps_train_copy():
     X[:] = 1000
     y[:] = 9
     np.testing.assert_array_equal(model.predict([[0], [10]]), [0, 1])
+
+
+def test_knn_minmax_changes_prediction():
+    """Khoảng cách min-max chọn lớp 1: 0.6 nhỏ hơn căn(0.16+1)."""
+    X, y, query = [[0, 0], [10, 1]], [0, 1], [[4, 1]]
+    raw = KNNClassifier(k=1, normalization="none").fit(X, y)
+    scaled = KNNClassifier(k=1, normalization="minmax").fit(X, y)
+    np.testing.assert_array_equal(raw.predict(query), [0])
+    np.testing.assert_array_equal(scaled.predict(query), [1])
+    distances, indices = scaled.kneighbors(query)
+    np.testing.assert_allclose(distances, [[0.6]])
+    np.testing.assert_array_equal(indices, [[1]])
+
+
+def test_knn_minmax_matches_manual_and_batch_independence():
+    """KNN chỉ học min/max train; thêm điểm vào lô dự đoán không đổi khách cũ."""
+    X = np.array([[0, 2], [2, 2], [10, 5], [12, 8]], dtype=float)
+    y = [0, 0, 1, 1]
+    query = np.array([[4, 5], [20, -1]], dtype=float)
+    params = fit_minmax(X)
+    internal = KNNClassifier(k=3, weights="distance", normalization="minmax").fit(X, y)
+    manual = KNNClassifier(k=3, weights="distance", normalization="none").fit(transform_minmax(X, params), y)
+    np.testing.assert_allclose(internal.predict_proba(query), manual.predict_proba(transform_minmax(query, params)))
+    alone = internal.predict_proba(query[:1])
+    batch = internal.predict_proba(np.vstack([query, [[99999, -99999]]]))
+    np.testing.assert_array_equal(alone[0], batch[0])
+    np.testing.assert_array_equal(internal.scaler_params_["min"], params["min"])
+    np.testing.assert_array_equal(internal.scaler_params_["max"], params["max"])
+
+
+@pytest.mark.parametrize("options,method", [
+    ({}, "zscore"), ({"standardize": True}, "zscore"),
+    ({"standardize": False}, "none"), ({"normalization": "minmax"}, "minmax"),
+    ({"normalization": "zscore"}, "zscore"), ({"normalization": "none"}, "none"),
+    ({"standardize": True, "normalization": "zscore"}, "zscore"),
+    ({"standardize": False, "normalization": "none"}, "none"),
+])
+def test_knn_legacy_and_new_normalization(options, method):
+    """Giữ cách gọi cũ và cho phương pháp mới hoạt động khi không truyền standardize."""
+    model = KNNClassifier(k=1, **options).fit([[0], [10]], [0, 1])
+    assert model.normalization_ == method
+
+
+@pytest.mark.parametrize("standardize,normalization", [
+    (True, "minmax"), (False, "minmax"), (True, "none"), (False, "zscore"),
+])
+def test_knn_conflicting_normalization(standardize, normalization):
+    """Hai tham số được truyền rõ nhưng chỉ phương pháp khác nhau phải báo mâu thuẫn."""
+    with pytest.raises(ValueError, match="Mâu thuẫn.*standardize.*normalization"):
+        KNNClassifier(k=1, standardize=standardize, normalization=normalization)
+
+
+def test_knn_invalid_normalization():
+    """Phương pháp sai phải nêu các giá trị hợp lệ bằng tiếng Việt."""
+    with pytest.raises(ValueError, match="'minmax', 'zscore' hoặc 'none'"):
+        KNNClassifier(normalization="invalid")

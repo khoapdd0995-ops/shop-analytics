@@ -67,6 +67,77 @@ def transform_zscore(data, mean, std):
     return result.reshape(original_shape)
 
 
+def fit_minmax(X):
+    """Học min/max train để cân bằng cột tiền hàng triệu và số đơn hàng chục.
+
+    Trả dict gồm vector min và max theo từng cột. Min-max nhạy với ngoại lệ:
+    một khách chi tiêu cực lớn có thể ép phần lớn khách vào khoảng rất hẹp.
+    """
+    values, _ = _feature_array(X)
+    return {"min": values.min(axis=0), "max": values.max(axis=0)}
+
+
+def transform_minmax(X, params):
+    """Áp (x-min)/(max-min) của train; cột hằng trả 0, không cắt ngoại khoảng.
+
+    Khách mới vượt min/max train có thể nhận giá trị ngoài [0,1]; không học
+    lại tham số từ dữ liệu mới để tránh rò rỉ và thay đổi thước đo.
+    """
+    values, original_shape = _feature_array(X)
+    try:
+        minimum = _numeric_array(params["min"], "Giá trị nhỏ nhất")
+        maximum = _numeric_array(params["max"], "Giá trị lớn nhất")
+    except (KeyError, TypeError) as error:
+        raise ValueError("Tham số min-max phải có các vector min và max.") from error
+    if minimum.ndim != 1 or maximum.ndim != 1:
+        raise ValueError("Tham số min và max phải là vector một chiều.")
+    if len(minimum) != values.shape[1] or len(maximum) != values.shape[1]:
+        raise ValueError("Số cột dữ liệu phải khớp số tham số min và max.")
+    if (maximum < minimum).any():
+        raise ValueError("Giá trị max không được nhỏ hơn min.")
+    with np.errstate(over="ignore", invalid="ignore"):
+        span = maximum - minimum
+        result = np.divide(values - minimum, span, out=np.zeros_like(values), where=span != 0)
+    if not np.isfinite(span).all() or not np.isfinite(result).all():
+        raise ValueError("Dữ liệu có độ lớn vượt khả năng chuẩn hóa min-max.")
+    return result.reshape(original_shape)
+
+
+def _validate_scaler_method(method):
+    """Chỉ nhận các phương pháp được triển khai để tránh chuẩn hóa sai thang đo."""
+    if not isinstance(method, str) or method not in ("minmax", "zscore", "none"):
+        raise ValueError("Phương pháp chuẩn hóa phải là 'minmax', 'zscore' hoặc 'none'.")
+
+
+def fit_scaler(X, method):
+    """Học tham số chuẩn hóa chỉ từ train; none chỉ ghi số cột để kiểm tra về sau."""
+    _validate_scaler_method(method)
+    if method == "minmax":
+        return fit_minmax(X)
+    if method == "zscore":
+        mean, std = fit_zscore(X)
+        return {"mean": mean, "std": std}
+    values, _ = _feature_array(X)
+    return {"n_features": values.shape[1]}
+
+
+def transform_scaler(X, params, method):
+    """Dùng cùng thước đo train cho khách mới, không tự tính lại hay cắt giá trị."""
+    _validate_scaler_method(method)
+    if method == "minmax":
+        return transform_minmax(X, params)
+    if method == "zscore":
+        try:
+            mean, std = params["mean"], params["std"]
+        except (KeyError, TypeError) as error:
+            raise ValueError("Tham số z-score phải có mean và std.") from error
+        return transform_zscore(X, mean, std)
+    values, original_shape = _feature_array(X)
+    if not isinstance(params, dict) or params.get("n_features") != values.shape[1]:
+        raise ValueError("Số cột dữ liệu phải khớp số cột khi tính tham số.")
+    return values.reshape(original_shape)
+
+
 def train_test_split(data, labels=None, *, test_size=0.2, seed=42, stratify=False):
     """Chia mẫu để đánh giá trên dữ liệu chưa dùng huấn luyện, có thể phân tầng.
 
