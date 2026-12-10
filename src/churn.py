@@ -3,7 +3,11 @@
 import numpy as np
 import pandas as pd
 
-from src.ml import _label_vector, fit_scaler, transform_scaler, _validate_scaler_method
+from src.ml import (
+    _label_vector, _numeric_array, _validate_scaler_method,
+    classification_metrics, confusion_matrix, fit_scaler,
+    stratified_kfold_indices, transform_scaler,
+)
 
 
 # Phân biệt standardize không được truyền và standardize=True được truyền rõ ràng.
@@ -635,3 +639,133 @@ class KNNClassifier:
         """Chọn lớp nhiều phiếu nhất; hòa thì nhãn nhỏ hơn nhờ classes_ tăng dần."""
         self._check_fitted()
         return self.classes_[np.argmax(self.predict_proba(X), axis=1)]
+
+
+class MajorityClassifier:
+    """Mốc so sánh đơn giản: luôn đoán lớp đông nhất trong khách train."""
+
+    def __init__(self):
+        """Chưa có nhãn phổ biến cho đến khi học tập train."""
+        self._is_fitted = False
+
+    def fit(self, X, y):
+        """Chỉ tính tỉ lệ lớp từ train, không nhìn nhãn của khách test."""
+        self._is_fitted = False
+        values = _tree_features(X)
+        if isinstance(y, (pd.Series, pd.Index)):
+            y = y.tolist()
+        labels = _label_vector(y, "Nhãn huấn luyện")
+        if len(values) != len(labels):
+            raise ValueError("X và y phải có cùng số mẫu.")
+        self.n_features_in_ = values.shape[1]
+        self.classes_, counts = np.unique(labels, return_counts=True)
+        self.class_probabilities_ = counts / len(labels)
+        self.majority_class_ = self.classes_[np.argmax(counts)]
+        self._is_fitted = True
+        return self
+
+    def predict_proba(self, X):
+        """Mọi khách mới nhận cùng tỉ lệ lớp đã quan sát trong train."""
+        if not self._is_fitted:
+            raise ValueError("Cần gọi fit trước khi dùng MajorityClassifier để dự đoán.")
+        values = _tree_features(X)
+        if values.shape[1] != self.n_features_in_:
+            raise ValueError("Số cột của X khi dự đoán phải bằng số đặc trưng lúc huấn luyện.")
+        return np.tile(self.class_probabilities_, (len(values), 1))
+
+    def predict(self, X):
+        """Đoán lớp đông nhất; hòa thì chọn nhãn nhỏ hơn nhờ classes_ tăng dần."""
+        probabilities = self.predict_proba(X)
+        return self.classes_[np.argmax(probabilities, axis=1)]
+
+
+def summarize_values(values):
+    """Trung bình và độ lệch chuẩn mẫu cho thấy kết quả thay đổi giữa các fold."""
+    array = _numeric_array(values, "Các giá trị cần tóm tắt")
+    if array.ndim != 1:
+        raise ValueError("Các giá trị cần tóm tắt phải là mảng một chiều.")
+    return float(array.mean()), float(array.std(ddof=1)) if len(array) > 1 else 0.0
+
+
+def cross_validate_models(X, y, model_factories, n_splits=5, seed=42):
+    """Cho mỗi khách làm test một lần, mọi mô hình dùng cùng fold phân tầng.
+
+    Tạo mô hình mới cho mỗi fold. X được chia nguyên thang đo; mọi bước học,
+    kể cả min-max của KNN, chỉ được chạy trong fit trên train của fold đó.
+    Đánh giá nhị phân với nhãn rời bỏ 1 bằng các độ đo sẵn có trong ml.py.
+    Trả (bảng theo fold, bảng tóm tắt). Std dùng ddof=1; pooled là độ đo
+    từ ma trận cộng dồn, không phải trung bình không trọng số giữa các fold.
+    """
+    values = _tree_features(X)
+    if isinstance(y, (pd.Series, pd.Index)):
+        y = y.tolist()
+    labels = _label_vector(y, "Nhãn y")
+    if len(values) != len(labels):
+        raise ValueError("X và y phải có cùng số mẫu.")
+    if not isinstance(model_factories, dict) or not model_factories:
+        raise ValueError("model_factories phải là từ điển không rỗng.")
+    for name, factory in model_factories.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Tên mô hình không được rỗng.")
+        if not callable(factory):
+            raise ValueError(f"Factory của mô hình {name!r} không gọi được.")
+    folds = stratified_kfold_indices(labels, n_splits=n_splits, seed=seed)
+    metrics = ("accuracy", "precision", "recall", "f1")
+    count_names = ("TP", "FP", "TN", "FN")
+    rows, created_models = [], []
+    for fold, (train, test) in enumerate(folds, 1):
+        for name, factory in model_factories.items():
+            try:
+                model = factory()
+            except Exception as error:
+                raise ValueError(f"Không gọi được factory của mô hình {name!r}; cần hàm không đối số.") from error
+            if not callable(getattr(model, "fit", None)) or not callable(getattr(model, "predict", None)):
+                raise ValueError(f"Mô hình {name!r} phải có phương thức fit và predict gọi được.")
+            if any(model is previous for previous in created_models):
+                raise ValueError(f"Factory của {name!r} phải tạo mô hình mới cho mỗi fold.")
+            created_models.append(model)
+            try:
+                model.fit(values[train], labels[train])
+                predictions = model.predict(values[test])
+                matrix = confusion_matrix(labels[test], predictions)
+            except Exception as error:
+                raise ValueError(f"Mô hình {name!r} lỗi tại fold {fold}: {error}") from error
+            rows.append({
+                "model": name, "fold": fold, "n_test": len(test),
+                **classification_metrics(matrix), **matrix,
+            })
+    by_fold = pd.DataFrame(rows)
+    baseline = (by_fold.loc[by_fold.model == "baseline"].set_index("fold")["accuracy"]
+                if "baseline" in model_factories else None)
+    summary_rows = []
+    for name in model_factories:
+        records = by_fold.loc[by_fold.model == name]
+        summary = {"model": name}
+        for metric in metrics:
+            mean, std = summarize_values(records[metric].to_numpy())
+            summary[f"{metric}_mean"], summary[f"{metric}_std"] = mean, std
+        pooled_matrix = {key: int(records[key].sum()) for key in count_names}
+        summary.update(pooled_matrix)
+        summary.update({f"pooled_{key}": value for key, value in classification_metrics(pooled_matrix).items()})
+        summary["folds_beating_baseline"] = (
+            int(np.count_nonzero(records.accuracy.to_numpy() > baseline.reindex(records.fold).to_numpy()))
+            if baseline is not None else pd.NA
+        )
+        summary_rows.append(summary)
+    return by_fold, pd.DataFrame(summary_rows)
+
+
+def default_model_factories(seed=42):
+    """Bốn mô hình với tham số cố định trước, không chọn theo kết quả kiểm tra chéo.
+
+    KNN dùng min-max bên trong fit của từng fold, tránh rò rỉ thông tin test.
+    """
+    if (isinstance(seed, (bool, np.bool_))
+            or not isinstance(seed, (int, np.integer)) or seed < 0):
+        raise ValueError("Seed phải là số nguyên không âm.")
+    return {
+        "baseline": lambda: MajorityClassifier(),
+        "DecisionTree": lambda: DecisionTree(max_depth=3, seed=seed),
+        "RandomForest": lambda: RandomForest(n_estimators=25, max_depth=3, seed=seed),
+        "KNN": lambda: KNNClassifier(k=5, weights="uniform", normalization="minmax"),
+    }

@@ -5,7 +5,7 @@ import pytest
 
 from src.ml import (
     classification_metrics, confusion_matrix, fit_minmax, fit_scaler, fit_zscore,
-    train_test_split, transform_minmax, transform_scaler, transform_zscore,
+    stratified_kfold_indices, train_test_split, transform_minmax, transform_scaler, transform_zscore,
 )
 
 
@@ -98,6 +98,66 @@ def test_scaler_invalid_method(method):
         fit_scaler([[1]], method)
     with pytest.raises(ValueError, match="'minmax', 'zscore' hoặc 'none'"):
         transform_scaler([[1]], {}, method)
+
+
+def test_stratified_kfold_partition_hand_calculated():
+    """15 khách chia 5 fold: mỗi test gồm 2 ở lại,1 rời bỏ; không mất/trùng khách."""
+    y = np.array([0] * 10 + [1] * 5)
+    folds = stratified_kfold_indices(y)
+    assert len(folds) == 5
+    all_tests = []
+    for train, test in folds:
+        assert len(train) == 12 and len(test) == 3
+        assert np.count_nonzero(y[test] == 0) == 2
+        assert np.count_nonzero(y[test] == 1) == 1
+        assert set(train).isdisjoint(test)
+        np.testing.assert_array_equal(np.sort(np.concatenate([train, test])), np.arange(15))
+        assert (np.diff(train) > 0).all() and (np.diff(test) > 0).all()
+        all_tests.extend(test.tolist())
+    assert len(set(all_tests)) == 15
+    np.testing.assert_array_equal(np.sort(all_tests), np.arange(15))
+
+
+def test_stratified_kfold_remainders_and_exact_rng_plan():
+    """26/14 khách chia theo array_split nên test lần lượt có 9,8,8,8,7 mẫu."""
+    y = np.array([0] * 26 + [1] * 14)
+    folds = stratified_kfold_indices(y, n_splits=5, seed=42)
+    assert [len(test) for _, test in folds] == [9, 8, 8, 8, 7]
+    assert [np.count_nonzero(y[test] == 0) for _, test in folds] == [6, 5, 5, 5, 5]
+    assert [np.count_nonzero(y[test] == 1) for _, test in folds] == [3, 3, 3, 3, 2]
+    rng = np.random.default_rng(42)
+    zero_parts = np.array_split(rng.permutation(np.arange(26)), 5)
+    one_parts = np.array_split(rng.permutation(np.arange(26, 40)), 5)
+    for fold, (_, test) in enumerate(folds):
+        np.testing.assert_array_equal(test, np.sort(np.concatenate([zero_parts[fold], one_parts[fold]])))
+
+
+def test_stratified_kfold_seed_reproducibility():
+    """Cùng seed cho cùng từng chỉ số, hai seed chọn sẵn cho fold khác nhau."""
+    y = [0] * 10 + [1] * 5
+    first = stratified_kfold_indices(y, seed=42)
+    repeated = stratified_kfold_indices(y, seed=42)
+    different = stratified_kfold_indices(y, seed=43)
+    for (train, test), (again_train, again_test) in zip(first, repeated):
+        np.testing.assert_array_equal(train, again_train)
+        np.testing.assert_array_equal(test, again_test)
+    assert any(not np.array_equal(left[1], right[1]) for left, right in zip(first, different))
+
+
+@pytest.mark.parametrize("y,n_splits,message", [
+    ([], 5, "rỗng"), ([0, 1, np.nan], 2, "NaN"),
+    ([0, None, 1], 2, "giá trị thiếu"),
+    ([0] * 5 + [1] * 5, 1, "n_splits.*số nguyên"),
+    ([0] * 5 + [1] * 5, 2.5, "n_splits.*số nguyên"),
+    ([0] * 5 + [1] * 5, True, "n_splits.*số nguyên"),
+    ([0, 1], 3, "lớn hơn số mẫu"),
+    ([0] * 10, 5, "chỉ có một lớp"),
+    ([0] * 10 + [1] * 4, 5, "Lớp 1 có 4 mẫu.*n_splits=5"),
+])
+def test_stratified_kfold_errors(y, n_splits, message):
+    """Không chia fold khi thiếu nhãn, sai số fold hoặc lớp quá ít khách."""
+    with pytest.raises(ValueError, match=message):
+        stratified_kfold_indices(y, n_splits=n_splits)
 
 
 def test_multiple_columns_and_unchanged_inputs():

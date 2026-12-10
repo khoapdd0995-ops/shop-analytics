@@ -248,6 +248,43 @@ def _label_vector(values, name):
     return array
 
 
+def stratified_kfold_indices(y, n_splits=5, seed=42):
+    """Chia khách thành các fold giữ tỉ lệ ở lại/rời bỏ để lớp ít vẫn được đánh giá.
+
+    Duyệt lớp tăng dần, xáo bằng một RNG rồi array_split; các phần đầu nhận
+    phần dư. Mỗi khách làm test đúng một lần. Trả chỉ số train/test tăng dần;
+    chỉ học chuẩn hóa trong train của từng fold, không dùng toàn bộ dữ liệu.
+    """
+    labels = _label_vector(y, "Nhãn y")
+    if (isinstance(n_splits, (bool, np.bool_))
+            or not isinstance(n_splits, (int, np.integer)) or n_splits < 2):
+        raise ValueError("n_splits phải là số nguyên lớn hơn hoặc bằng 2.")
+    if n_splits > len(labels):
+        raise ValueError("n_splits không được lớn hơn số mẫu.")
+    if (isinstance(seed, (bool, np.bool_))
+            or not isinstance(seed, (int, np.integer)) or seed < 0):
+        raise ValueError("Seed phải là số nguyên không âm.")
+    classes, counts = np.unique(labels, return_counts=True)
+    if len(classes) < 2:
+        raise ValueError("Cần ít nhất hai lớp; y hiện chỉ có một lớp.")
+    for label, count in zip(classes, counts):
+        if count < n_splits:
+            raise ValueError(f"Lớp {label} có {count} mẫu, ít hơn n_splits={n_splits}.")
+    rng = np.random.default_rng(seed)
+    parts = [[] for _ in range(n_splits)]
+    for label in classes:
+        shuffled = rng.permutation(np.flatnonzero(labels == label))
+        for fold, indices in enumerate(np.array_split(shuffled, n_splits)):
+            parts[fold].append(indices)
+    result = []
+    for fold_parts in parts:
+        test = np.sort(np.concatenate(fold_parts))
+        train_mask = np.ones(len(labels), dtype=bool)
+        train_mask[test] = False
+        result.append((np.flatnonzero(train_mask), test))
+    return result
+
+
 def confusion_matrix(y_true, y_pred, *, positive_label=1):
     """Đếm TP/FP/TN/FN, coi nhãn dương là khách rời bỏ.
 

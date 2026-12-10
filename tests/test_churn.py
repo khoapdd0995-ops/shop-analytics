@@ -5,12 +5,13 @@ import pandas as pd
 import pytest
 
 from src.churn import (
-    DecisionTree, KNNClassifier, RandomForest, bootstrap_indices, build_churn_dataset,
-    default_cutoff, gini_impurity, majority_vote,
+    DecisionTree, KNNClassifier, MajorityClassifier, RandomForest, bootstrap_indices,
+    build_churn_dataset, cross_validate_models, default_cutoff, default_model_factories,
+    gini_impurity, majority_vote, summarize_values,
 )
 from src.ml import (
     classification_metrics, confusion_matrix, fit_minmax, fit_zscore,
-    transform_minmax, transform_zscore,
+    stratified_kfold_indices, transform_minmax, transform_zscore,
 )
 
 
@@ -773,3 +774,185 @@ def test_knn_invalid_normalization():
     """Phương pháp sai phải nêu các giá trị hợp lệ bằng tiếng Việt."""
     with pytest.raises(ValueError, match="'minmax', 'zscore' hoặc 'none'"):
         KNNClassifier(normalization="invalid")
+
+
+@pytest.mark.parametrize("labels,expected", [([0, 0, 1], 0), ([0, 1], 0), ([1, 1, 0], 1)])
+def test_majority_classifier_hand_calculated(labels, expected):
+    """Baseline chọn lớp train đông nhất, hòa chọn nhãn nhỏ hơn."""
+    model = MajorityClassifier().fit(np.arange(len(labels)).reshape(-1, 1), labels)
+    np.testing.assert_array_equal(model.predict([[20], [30]]), [expected, expected])
+    if labels == [0, 0, 1]:
+        np.testing.assert_allclose(model.predict_proba([[20], [30]]), [[2 / 3, 1 / 3]] * 2)
+
+
+def test_majority_classifier_errors():
+    """Baseline cần fit, dữ liệu số hợp lệ, đủ nhãn và đúng số cột."""
+    model = MajorityClassifier()
+    with pytest.raises(ValueError, match="gọi fit"):
+        model.predict([[1]])
+    with pytest.raises(ValueError, match="gọi fit"):
+        model.predict_proba([[1]])
+    with pytest.raises(ValueError, match="X rỗng"):
+        model.fit([], [])
+    with pytest.raises(ValueError, match="cùng số mẫu"):
+        model.fit([[1], [2]], [0])
+    with pytest.raises(ValueError, match="giá trị thiếu"):
+        model.fit([[np.nan]], [0])
+    model.fit([[1], [2]], [0, 1])
+    with pytest.raises(ValueError, match="Số cột"):
+        model.predict([[1, 2]])
+
+
+def test_summarize_values_sample_std():
+    """Năm accuracy có mean=0.8 và std mẫu căn 0.02; một giá trị có std=0."""
+    mean, std = summarize_values([0.8, 0.6, 1.0, 0.8, 0.8])
+    assert mean == pytest.approx(0.8)
+    assert std == pytest.approx(0.1414213562)
+    assert summarize_values([0.8]) == (0.8, 0)
+
+
+def test_cross_validate_baseline_hand_calculated():
+    """Mỗi fold TN=2,FN=1; cộng dồn TN=10,FN=5,accuracy=2/3,std=0."""
+    X, y = np.arange(15).reshape(-1, 1), np.array([0] * 10 + [1] * 5)
+    by_fold, summary = cross_validate_models(X, y, {"baseline": MajorityClassifier})
+    assert by_fold.n_test.tolist() == [3] * 5
+    np.testing.assert_allclose(by_fold.accuracy, [2 / 3] * 5)
+    for column, expected in {"TP": 0, "FP": 0, "TN": 2, "FN": 1,
+                              "precision": 0, "recall": 0, "f1": 0}.items():
+        assert by_fold[column].eq(expected).all()
+    row = summary.iloc[0]
+    assert row.TP == 0 and row.FP == 0 and row.TN == 10 and row.FN == 5
+    assert row.accuracy_mean == pytest.approx(2 / 3)
+    assert row.accuracy_std == pytest.approx(0)
+    assert row.pooled_accuracy == pytest.approx(2 / 3)
+    assert row.folds_beating_baseline == 0
+
+
+def test_cross_validate_perfect_feature_and_baseline():
+    """Đặc trưng chính là nhãn: cây một tầng đúng mọi fold và thắng baseline 5 lần."""
+    y = np.array([0] * 10 + [1] * 5)
+    by_fold, summary = cross_validate_models(y.reshape(-1, 1), y, {
+        "tree": lambda: DecisionTree(max_depth=1), "baseline": MajorityClassifier,
+    })
+    assert by_fold.loc[by_fold.model == "tree", "accuracy"].eq(1).all()
+    row = summary.set_index("model").loc["tree"]
+    assert row.TP == 5 and row.TN == 10 and row.FP == 0 and row.FN == 0
+    assert row.pooled_accuracy == 1 and row.folds_beating_baseline == 5
+
+
+def test_cross_validate_noise_not_training_resubstitution():
+    """Cây học thuộc nhiễu trên train không được chấm lại chính train khi kiểm tra chéo."""
+    X = np.random.default_rng(0).normal(size=(60, 3))
+    y = np.array([0] * 40 + [1] * 20)
+    tree = DecisionTree(max_depth=None).fit(X, y)
+    assert classification_metrics(confusion_matrix(y, tree.predict(X)))["accuracy"] == 1
+    _, summary = cross_validate_models(X, y, {"tree": lambda: DecisionTree(max_depth=None)})
+    assert summary.pooled_accuracy.iloc[0] <= 0.85
+    assert summary.folds_beating_baseline.isna().all()
+
+
+def test_cross_validate_same_fold_and_factory_call_count():
+    """Hai mô hình ghi lại cùng khách test, mỗi factory được gọi đúng một lần mỗi fold."""
+    records, calls = {"a": [], "b": []}, {"a": 0, "b": 0}
+
+    class Recorder(MajorityClassifier):
+        """Baseline ghi lại khách được dùng để đánh giá, không thay thuật toán."""
+
+        def __init__(self, name):
+            """Giữ tên để ghi kết quả vào đúng mô hình trong test."""
+            super().__init__()
+            self.name = name
+
+        def predict(self, X):
+            """Ghi mã hàng nguyên gốc nhằm phát hiện chuẩn hóa toàn bộ trước chia fold."""
+            records[self.name].append(X[:, 0].copy())
+            return super().predict(X)
+
+    def make_factory(name):
+        """Đóng gói factory không đối số và bộ đếm số lần tạo mô hình."""
+        def factory():
+            """Mỗi lần gọi phải tạo một đối tượng mô hình khác."""
+            calls[name] += 1
+            return Recorder(name)
+        return factory
+
+    X, y = np.arange(15).reshape(-1, 1), np.array([0] * 10 + [1] * 5)
+    cross_validate_models(X, y, {"a": make_factory("a"), "b": make_factory("b")})
+    assert calls == {"a": 5, "b": 5}
+    for fold, (_, test) in enumerate(stratified_kfold_indices(y)):
+        np.testing.assert_array_equal(records["a"][fold], records["b"][fold])
+        np.testing.assert_array_equal(records["a"][fold], test)
+
+
+def test_cross_validate_knn_scaler_fits_only_fold_train():
+    """Tham số KNN mỗi fold phải bằng min/max train riêng, không phải toàn bộ khách."""
+    fitted = []
+
+    class RecordingKNN(KNNClassifier):
+        """Ghi lại dữ liệu và tham số KNN sau fit để kiểm tra chống rò rỉ."""
+
+        def fit(self, X, y):
+            """Lưu bản sao train nguyên gốc, vẫn dùng fit thật của KNN."""
+            super().fit(X, y)
+            fitted.append((X.copy(), self.scaler_params_))
+            return self
+
+    X = np.column_stack([np.arange(15), np.arange(15) ** 2])
+    y = np.array([0] * 10 + [1] * 5)
+    original = X.copy()
+    cross_validate_models(X, y, {"knn": lambda: RecordingKNN(k=3, normalization="minmax")})
+    for (observed, params), (train, _) in zip(fitted, stratified_kfold_indices(y)):
+        np.testing.assert_array_equal(observed, X[train])
+        np.testing.assert_array_equal(params["min"], X[train].min(axis=0))
+        np.testing.assert_array_equal(params["max"], X[train].max(axis=0))
+    np.testing.assert_array_equal(X, original)
+
+
+def test_default_factories_and_seed_reproducibility():
+    """Bốn mô hình có cấu hình cố định và cùng seed cho bảng số liệu giống hệt."""
+    factories = default_model_factories(seed=43)
+    assert set(factories) == {"baseline", "DecisionTree", "RandomForest", "KNN"}
+    assert factories["DecisionTree"]().seed == 43
+    assert factories["DecisionTree"]().max_depth == 3
+    assert factories["RandomForest"]().seed == 43
+    assert factories["RandomForest"]().n_estimators == 25
+    assert factories["RandomForest"]().max_depth == 3
+    assert factories["KNN"]().normalization == "minmax"
+    assert factories["KNN"]().k == 5 and factories["KNN"]().weights == "uniform"
+    X = np.random.default_rng(0).normal(size=(20, 3))
+    y = np.array([0] * 10 + [1] * 10)
+    first = cross_validate_models(X, y, factories, seed=43)
+    repeated = cross_validate_models(X, y, default_model_factories(43), seed=43)
+    for left, right in zip(first, repeated):
+        pd.testing.assert_frame_equal(left, right)
+
+
+@pytest.mark.parametrize("factories,message", [
+    ({}, "không rỗng"), ({"": MajorityClassifier}, "Tên mô hình"),
+    ({"   ": MajorityClassifier}, "Tên mô hình"),
+    ({"bad": 2}, "không gọi được"),
+    ({"bad": lambda required: MajorityClassifier()}, "Không gọi được factory"),
+    ({"bad": lambda: object()}, "fit và predict"),
+])
+def test_cross_validate_invalid_factories(factories, message):
+    """Tên, factory và giao diện mô hình sai phải được báo bằng tiếng Việt."""
+    with pytest.raises(ValueError, match=message):
+        cross_validate_models(np.arange(15).reshape(-1, 1), [0] * 10 + [1] * 5, factories)
+
+
+def test_cross_validate_reused_model_is_rejected():
+    """Không cho factory trả lại một mô hình cũ đã học fold trước."""
+    singleton = MajorityClassifier()
+    with pytest.raises(ValueError, match="mô hình mới cho mỗi fold"):
+        cross_validate_models(np.arange(15).reshape(-1, 1), [0] * 10 + [1] * 5,
+                              {"bad": lambda: singleton})
+
+
+@pytest.mark.parametrize("X,y,message", [
+    ([], [], "X rỗng"), ([[1], [2]], [0], "cùng số mẫu"),
+    ([[np.nan]], [0], "giá trị thiếu"), ([["bad"]], [0], "số hợp lệ"),
+])
+def test_cross_validate_invalid_data(X, y, message):
+    """Không chia fold từ dữ liệu thiếu, rỗng hoặc không khớp nhãn."""
+    with pytest.raises(ValueError, match=message):
+        cross_validate_models(X, y, {"baseline": MajorityClassifier})
