@@ -4,3 +4,6 @@ __pycache__/
 .env
 .pytest_cache/
 .pytest_tmp*/
+
+data/online_retail.csv
+data/Online Retail.xlsx
