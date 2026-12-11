@@ -3,7 +3,7 @@
 import numpy as np
 import pandas as pd
 
-from src.ml import fit_scaler, transform_scaler
+from src.ml import _numeric_array, fit_scaler, transform_scaler
 
 
 def calculate_rfm(
@@ -62,17 +62,31 @@ def calculate_rfm(
     return result
 
 
-def normalize_rfm(rfm, method="minmax"):
+def normalize_rfm(rfm, method="minmax", *, transform="none", log_transform=None):
     """Chuẩn hóa ba cột RFM cho khoảng cách gom khách, trả (mảng, tham số).
 
     Mặc định min-max đưa cột tiền và số đơn về [0,1], nhưng nhạy với ngoại lệ.
-    Z-score đưa cột về trung bình 0. Không thay đổi bảng RFM theo thang gốc.
+    Z-score đưa cột về trung bình 0. Có thể lấy log1p(R,F,M) trước chuẩn hóa
+    để nén đuôi dài, giữ cả giá trị 0 và không bỏ khách hay cắt ngoại lệ.
+    Không thay đổi bảng RFM theo thang gốc.
     """
     columns = ["Recency", "Frequency", "Monetary"]
     missing = [column for column in columns if column not in rfm.columns]
     if missing:
         raise ValueError("Thiếu cột RFM cần chuẩn hóa: " + ", ".join(missing))
-    values = rfm.loc[:, columns].to_numpy()
+    if not isinstance(transform, str) or transform not in ("none", "log1p"):
+        raise ValueError("Biến đổi phải là 'none' hoặc 'log1p'.")
+    if log_transform is not None:
+        if not isinstance(log_transform, (bool, np.bool_)):
+            raise ValueError("Tùy chọn lấy log phải là True hoặc False.")
+        if transform == "log1p" and not log_transform:
+            raise ValueError("transform và log_transform mâu thuẫn nhau.")
+        transform = "log1p" if log_transform else "none"
+    values = _numeric_array(rfm.loc[:, columns].to_numpy(), "Dữ liệu RFM")
+    if transform == "log1p":
+        if (values < 0).any():
+            raise ValueError("Lấy log1p cho RFM yêu cầu giá trị không âm; không tự bỏ khách.")
+        values = np.log1p(values)
     params = fit_scaler(values, method)
     return transform_scaler(values, params, method), params
 
@@ -274,7 +288,7 @@ def silhouette_score(data, labels, *, max_samples=3000, seed=42):
     return float(silhouette_samples(values, labels).mean())
 
 
-def choose_k(data, k_min=2, k_max=6, *, seed=42, max_samples=3000):
+def choose_k(data, k_min=2, k_max=6, *, seed=42, max_samples=3000, include_cluster_sizes=False):
     """Thử số nhóm khách trên RFM đã chuẩn hóa, chọn silhouette trung bình cao nhất.
 
     Khoảng k gồm cả hai đầu. Trả (bảng k/silhouette/inertia, k tốt nhất).
@@ -295,7 +309,11 @@ def choose_k(data, k_min=2, k_max=6, *, seed=42, max_samples=3000):
         n_clusters = len(np.unique(labels))
         score = (silhouette_score(values, labels, max_samples=max_samples, seed=seed)
                  if 2 <= n_clusters < len(values) else np.nan)
-        rows.append({"k": k, "silhouette": score, "inertia": inertia})
+        sizes = np.bincount(labels, minlength=k)
+        row = {"k": k, "silhouette": score, "inertia": inertia, "smallest_cluster": int(sizes.min())}
+        if include_cluster_sizes:
+            row.update(min_cluster_size=int(sizes.min()), max_cluster_size=int(sizes.max()))
+        rows.append(row)
     table = pd.DataFrame(rows)
     if table["silhouette"].isna().all():
         raise ValueError("Không có k nào tạo được đủ cụm hợp lệ để tính silhouette.")
@@ -303,15 +321,35 @@ def choose_k(data, k_min=2, k_max=6, *, seed=42, max_samples=3000):
     return table, best_k
 
 
+def compare_rfm_normalizations(rfm, k_min=2, k_max=6, *, seed=42):
+    """So bốn tổ hợp log/không log với min-max/z-score, không chọn hộ phương pháp.
+
+    Kích thước cụm nhỏ nhất tính cả cụm rỗng (0). Silhouette trên dữ liệu lớn
+    vẫn dùng cơ chế lấy mẫu của choose_k. Mọi khách được giữ nguyên.
+    """
+    tables = []
+    for method in ("minmax", "zscore"):
+        for log_transform in (False, True):
+            normalized, _ = normalize_rfm(rfm, method, log_transform=log_transform)
+            table, _ = choose_k(normalized, k_min, k_max, seed=seed, include_cluster_sizes=True)
+            table.insert(0, "log_transform", log_transform)
+            table.insert(0, "normalization", method)
+            table["n_customers"] = len(rfm)
+            tables.append(table)
+    return pd.concat(tables, ignore_index=True)
+
+
 def summarize_clusters(
-    rfm, *, cluster_col="cluster", r_col="Recency", f_col="Frequency", m_col="Monetary"
+    rfm, *, cluster_col="cluster", r_col="Recency", f_col="Frequency", m_col="Monetary", reference="mean"
 ):
     """Tóm tắt số khách, phần trăm và trung bình RFM gốc để chủ shop so sánh nhóm.
 
-    Chỉ mô tả 'cao' khi trung bình cụm >= trung bình toàn bộ khách, còn lại
+    Chỉ mô tả 'cao' khi trung bình cụm >= mốc mean hoặc median toàn bộ khách, còn lại
     là 'thấp'; không tự đặt tên nhóm. Chỉ trả các cụm thực sự có khách,
     kể cả nhãn không liên tiếp hoặc categorical có cụm không được dùng.
     """
+    if not isinstance(reference, str) or reference not in ("mean", "median"):
+        raise ValueError("Mốc tham chiếu reference phải là 'mean' hoặc 'median'.")
     if rfm.empty:
         raise ValueError("Bảng RFM rỗng; chưa có khách để tóm tắt cụm.")
     columns = [cluster_col, r_col, f_col, m_col]
@@ -338,6 +376,6 @@ def summarize_clusters(
     result.insert(1, "percentage", result["customer_count"] / len(working) * 100)
     for label, column in (("R", r_col), ("F", f_col), ("M", m_col)):
         result[f"{label}_level"] = np.where(
-            result[f"{label}_mean"] >= working[column].mean(), "cao", "thấp"
+            result[f"{label}_mean"] >= getattr(working[column], reference)(), "cao", "thấp"
         )
     return result

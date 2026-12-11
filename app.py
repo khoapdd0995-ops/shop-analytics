@@ -10,11 +10,16 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 
-from src.data import clean_orders, data_quality_report, read_orders, validate_columns
+from src.data import (
+    clean_orders, data_quality_report, detect_service_codes, read_orders,
+    service_code_summary, validate_columns,
+)
 from src.stats import (
     describe_numeric, detect_outliers_iqr, frequency_table, histogram_values, mode_of,
 )
-from src.rfm import calculate_rfm, choose_k, kmeans, normalize_rfm, summarize_clusters
+from src.rfm import (
+    calculate_rfm, choose_k, compare_rfm_normalizations, kmeans, normalize_rfm, summarize_clusters,
+)
 from src.rules import (
     apriori, association_rules, build_baskets, format_itemset, rules_for_product,
 )
@@ -51,9 +56,15 @@ def load_data(content, file_type):
 
 
 @st.cache_data(show_spinner=False, max_entries=5)
-def cached_choose_k(normalized, k_max, seed=42, method="minmax"):
+def cached_choose_k(normalized, k_max, seed=42, method="minmax", log_transform=False):
     """Cache gồm cả phương pháp để đổi chuẩn hóa luôn tạo lần so sánh mới."""
     return choose_k(normalized, k_min=2, k_max=k_max, seed=seed)
+
+
+@st.cache_data(show_spinner=False, max_entries=5)
+def cached_compare_rfm(rfm, k_max, seed=42):
+    """Giữ bảng bốn tổ hợp để người dùng xem rồi tự quyết định, không chọn mặc định."""
+    return compare_rfm_normalizations(rfm, k_max=k_max, seed=seed)
 
 
 @st.cache_data(show_spinner=False, max_entries=3)
@@ -227,15 +238,44 @@ def render_segmentation():
         clear_segmentation()
         st.warning(f"Chỉ có {n_customers} khách. Cần ít nhất 3 khách để đánh giá và phân khúc; hãy bổ sung dữ liệu rồi làm sạch lại.")
         return
+    st.subheader("So sánh bốn tổ hợp chuẩn hóa")
+    k_max = min(6, n_customers - 1)
+    try:
+        with st.spinner("Đang so sánh min-max/z-score, có và không lấy log..."):
+            four_methods = cached_compare_rfm(rfm, k_max, seed=42)
+        comparison_display = four_methods.drop(columns=["min_cluster_size"]).replace({
+            "normalization": {"minmax": "Min-max", "zscore": "Z-score"},
+            "log_transform": {False: "Không log", True: "Log1p(R,F,M)"},
+        }).rename(columns={
+            "normalization": "Chuẩn hóa", "log_transform": "Biến đổi trước",
+            "k": "Số cụm", "silhouette": "Silhouette", "inertia": "Inertia",
+            "smallest_cluster": "Cụm nhỏ nhất", "max_cluster_size": "Cụm lớn nhất",
+            "n_customers": "Số khách",
+        })
+        st.dataframe(comparison_display.style.format({"Silhouette": "{:.4f}", "Inertia": "{:.4f}"}), hide_index=True)
+        st.caption("Cụm nhỏ nhất bằng 0 nghĩa là có cụm rỗng. Log1p = ln(1+x), giữ giá trị 0 và mọi khách; không cắt ngoại lệ. Không so trực tiếp inertia giữa các thang đo khác nhau.")
+    except ValueError as error:
+        st.warning(str(error))
     normalization_names = {"minmax": "Min-max", "zscore": "Z-score"}
     method = st.selectbox(
         "Phương pháp chuẩn hóa", ["minmax", "zscore"],
-        format_func=normalization_names.get, key="rfm_normalization",
+        format_func=normalization_names.get, key="rfm_normalization_choice",
+        index=None, placeholder="Xem bảng rồi chọn phương pháp",
         on_change=clear_segmentation,
     )
+    transform_names = {"none": "Không", "log1p": "log1p"}
+    transform = st.selectbox(
+        "Biến đổi trước khi chuẩn hóa", ["none", "log1p"],
+        format_func=transform_names.get, on_change=clear_segmentation,
+    )
+    log_transform = transform == "log1p"
     st.caption("Min-max đưa mỗi cột về khoảng 0 đến 1 và nhạy với ngoại lệ; Z-score đưa mỗi cột về trung bình 0.")
+    if method is None:
+        clear_segmentation()
+        st.info("Chưa chọn mặc định. Hãy xem bốn tổ hợp ở trên rồi chọn cách phân cụm.")
+        return
     try:
-        normalized, scaler_params = normalize_rfm(rfm, method=method)
+        normalized, scaler_params = normalize_rfm(rfm, method=method, transform=transform)
     except ValueError as error:
         clear_segmentation()
         st.error(str(error))
@@ -247,8 +287,11 @@ def render_segmentation():
         st.info(f"Có {n_customers} khách nên chỉ thử k từ 2 đến {k_max}; silhouette cần số cụm nhỏ hơn số khách.")
     try:
         with st.spinner("Đang so sánh silhouette và inertia..."):
-            comparison, suggested = cached_choose_k(normalized, k_max, seed=42, method=method)
-        st.dataframe(comparison, hide_index=True)
+            comparison, suggested = cached_choose_k(normalized, k_max, seed=42, method=method, log_transform=log_transform)
+        st.dataframe(comparison.rename(columns={
+            "k": "Số cụm", "silhouette": "Silhouette", "inertia": "Quán tính",
+            "smallest_cluster": "Cụm nhỏ nhất",
+        }), hide_index=True)
         figure = go.Figure()
         figure.add_trace(go.Scatter(
             x=comparison["k"], y=comparison["silhouette"],
@@ -275,7 +318,7 @@ def render_segmentation():
         st.warning("Chưa so sánh được số cụm. Bạn vẫn có thể chọn k và thử phân cụm bên dưới.")
 
     k = st.number_input("Số cụm k", min_value=2, max_value=8, value=3, step=1)
-    signature = (st.session_state["cleaning_signature"], cutoff.isoformat(), k, method)
+    signature = (st.session_state["cleaning_signature"], cutoff.isoformat(), k, method, log_transform)
     if st.session_state.get("segmentation_signature") != signature:
         clear_segmentation()
     enough_customers = n_customers >= k
@@ -287,11 +330,12 @@ def render_segmentation():
             with st.spinner("Đang phân cụm khách hàng..."):
                 labels, centroids, inertia, iterations = kmeans(normalized, k, seed=42)
                 customers = rfm.assign(cluster=labels)
-                summary = summarize_clusters(customers)
+                summary = summarize_clusters(customers, reference="median")
             st.session_state["segmentation_result"] = {
                 "customers": customers, "summary": summary,
                 "centroids": centroids, "inertia": inertia, "iterations": iterations,
                 "scaler_params": scaler_params, "normalization": method, "k": k, "seed": 42,
+                "log_transform": log_transform,
                 "snapshot_date": cutoff,
             }
             st.session_state["segmentation_signature"] = signature
@@ -317,6 +361,9 @@ def render_segmentation():
         names[cluster] = label or f"Nhóm {cluster}"
     result["names"] = names
     summary = result["summary"].copy()
+    smallest = int(summary["customer_count"].min())
+    if smallest < 10 or smallest < 0.01 * n_customers or len(summary) < k:
+        st.warning("Có cụm rất nhỏ, có thể là nhóm ngoại lệ; silhouette cao chưa chắc là phân khúc tốt.")
     summary["group_name"] = summary.index.map(names)
     summary["display_group"] = [f"{names[cluster]} (cụm {cluster})" for cluster in summary.index]
     cluster_color_map = {
@@ -327,7 +374,7 @@ def render_segmentation():
     if len(summary) < k:
         st.warning(f"Yêu cầu {k} cụm nhưng chỉ có {len(summary)} cụm có khách, có thể do RFM trùng nhau. Hãy cân nhắc giảm k.")
     st.subheader("Đặc điểm từng cụm")
-    st.caption("Trung bình RFM dùng thang gốc. 'cao' nghĩa là lớn hơn hoặc bằng trung bình toàn bộ khách, còn lại là 'thấp'. R cao nghĩa là khách lâu chưa quay lại; các mô tả này không tự kết luận khách tốt hay xấu.")
+    st.caption("Trung bình RFM dùng thang gốc; cao nghĩa là lớn hơn hoặc bằng trung vị toàn bộ khách, còn lại là thấp. R cao nghĩa là khách lâu chưa quay lại; không tự kết luận khách tốt hay xấu.")
     summary_labels = {
         "customer_count": "Số khách", "percentage": "Tỉ lệ (%)",
         "R_mean": "R trung bình", "F_mean": "F trung bình", "M_mean": "M trung bình",
@@ -753,7 +800,32 @@ def main():
     )
     total_col = st.text_input("Tên cột thành tiền mới", value="line_total")
     drop_duplicates = st.checkbox("Bỏ dòng trùng hoàn toàn", value=True)
-    signature = (source_signature, tuple(mapping.items()), cancel_prefix, total_col, drop_duplicates)
+    net_cancellations = st.checkbox("Trừ các đơn hủy khỏi đơn mua trước đó", value=True)
+    st.caption("Đối trừ từ lần mua gần nhất đi ngược lại, cùng khách và sản phẩm, không ghép theo đơn giá; giữ giá dòng mua. Đối trừ trước bỏ trùng. Dòng hủy không ghép được vẫn bị loại.")
+    product_col = mapping.get("product_col")
+    detected_codes = detect_service_codes(data[product_col]) if product_col in data.columns else []
+    service_options = sorted(set(detected_codes) | (
+        set(data[product_col].dropna().astype(str).str.strip()) if product_col in data.columns else set()
+    ))
+    service_source = (source_signature, product_col)
+    if st.session_state.get("service_selection_source") != service_source:
+        st.session_state.pop("excluded_products_widget", None)
+        st.session_state["service_selection_source"] = service_source
+    excluded_codes = tuple(st.multiselect(
+        "Loại mã dịch vụ hoặc điều chỉnh", service_options, default=detected_codes,
+        key="excluded_products_widget",
+    ))
+    st.caption("Mặc định gợi ý mã không có chữ số như POST, M, D; 85123A không phải mã dịch vụ theo quy tắc này. Có thể thêm hoặc bỏ mã. Dòng bị loại không đi vào tổng quan, RFM, luật hay dữ liệu rời bỏ.")
+    if all(mapping.get(role) in data.columns for role in ("product_col", "quantity_col", "price_col")):
+        service_table = service_code_summary(
+            data, product_col=product_col, quantity_col=mapping["quantity_col"],
+            price_col=mapping["price_col"], codes=excluded_codes,
+        )
+        if not service_table.empty:
+            st.dataframe(service_table.rename(columns={
+                "product_code": "Mã được liệt kê", "row_count": "Số dòng gốc", "total_amount": "Tổng tiền gốc",
+            }).style.format({"Tổng tiền gốc": "{:,.2f}"}), hide_index=True)
+    signature = (source_signature, tuple(mapping.items()), cancel_prefix, total_col, drop_duplicates, excluded_codes, net_cancellations)
     if st.session_state.get("cleaning_signature") != signature:
         clear_clean_data()
 
@@ -781,6 +853,7 @@ def main():
                 clean, stats = clean_orders(
                     data, **mapping, cancel_prefix=cancel_prefix, total_col=total_col,
                     drop_duplicates=drop_duplicates,
+                    exclude_products=excluded_codes, net_cancellations=net_cancellations,
                 )
         except Exception:
             clear_clean_data()
@@ -790,7 +863,8 @@ def main():
             "clean_data": clean, "cleaning_stats": stats,
             "column_mapping": mapping.copy(),
             "cleaning_options": {"cancel_prefix": cancel_prefix, "total_col": total_col,
-                                 "drop_duplicates": drop_duplicates},
+                                 "drop_duplicates": drop_duplicates, "exclude_products": excluded_codes,
+                                 "net_cancellations": net_cancellations},
             "raw_data": data,
             "source_name": source_name, "rows_before": len(data),
             "cleaning_signature": signature,
@@ -810,6 +884,14 @@ def main():
         st.write("Số dòng đã bỏ theo từng lý do")
         st.caption("Mỗi dòng chỉ được đếm ở lý do đầu tiên gặp, theo thứ tự trong bảng.")
         st.dataframe(stats.rename(columns={"ly_do": "Lý do", "so_dong_bo": "Số dòng đã bỏ"}), hide_index=True)
+        net_info = stats.attrs.get("net_cancellations", {})
+        if net_info.get("enabled"):
+            st.caption(
+                f"Có {net_info['matched_cancellation_rows']} dòng hủy khớp được mua; "
+                f"{net_info['partially_reduced_purchase_rows']} dòng mua chỉ giảm một phần; "
+                f"{net_info['unmatched_quantity']:g} đơn vị hủy không ghép được. "
+                "Dòng giảm một phần không tính là dòng bị loại."
+            )
         invalid_dates = int(stats.loc[stats["ly_do"] == "Ngày không hợp lệ", "so_dong_bo"].sum())
         if invalid_dates:
             st.warning(f"Đã bỏ {invalid_dates} dòng có ngày sai hoặc thiếu. Hãy kiểm tra cột ngày đã chọn và định dạng ngày trong file.")

@@ -5,7 +5,7 @@ from io import BytesIO
 import pandas as pd
 import pytest
 
-from src.data import clean_orders, data_quality_report, read_orders, validate_columns
+from src.data import clean_orders, data_quality_report, detect_service_codes, read_orders, service_code_summary, validate_columns
 
 
 @pytest.fixture
@@ -97,6 +97,7 @@ def test_clean_errors_and_counts(small_data, columns):
         "Thiếu mã khách": 3, "Ngày không hợp lệ": 1,
         "Số không hợp lệ": 2, "Số lượng không dương": 2,
         "Đơn giá không dương": 1, "Đơn hủy": 1, "Dòng trùng hoàn toàn": 0,
+        "Mã dịch vụ hoặc điều chỉnh": 0, "Dòng mua bị hủy hết": 0,
     }
     assert stats["so_dong_bo"].sum() + len(clean) == len(data)
     pd.testing.assert_frame_equal(data, before)
@@ -218,3 +219,116 @@ def test_duplicates_use_all_original_columns(small_data, columns):
     assert len(clean) == 3
     assert stats.set_index("ly_do")["so_dong_bo"]["Dòng trùng hoàn toàn"] == 1
     assert stats["so_dong_bo"].sum() == 2
+
+
+def test_service_codes_excluded_before_analysis(small_data, columns):
+    """Mã dịch vụ bị loại ở dữ liệu chung nên không đi vào RFM hay giỏ hàng."""
+    service = small_data.iloc[[0]].assign(hang="POST", don="P1")
+    data = pd.concat([small_data, service], ignore_index=True)
+    clean, stats = clean_orders(data, exclude_products=["POST"], **columns)
+    assert len(clean) == 2 and "POST" not in clean.hang.tolist()
+    assert stats.set_index("ly_do").loc["Mã dịch vụ hoặc điều chỉnh", "so_dong_bo"] == 1
+    restored, _ = clean_orders(data, excluded_product_codes=[], **columns)
+    assert len(restored) == 3
+
+
+def test_custom_service_list_and_alphanumeric_products(small_data, columns):
+    """Danh sách chỉnh được, không loại mọi mã có chữ như 85123A."""
+    data = small_data.assign(hang=["85123A", "SHIP"])
+    clean, _ = clean_orders(data, excluded_product_codes=["SHIP"], **columns)
+    assert clean.hang.tolist() == ["85123A"]
+
+
+def test_detect_service_codes():
+    """Mã không chứa số được gợi ý, mã có hậu tố chữ vẫn giữ là sản phẩm."""
+    assert detect_service_codes(["POST", "M", "BANK CHARGES", "85123A", "22112", "D", "M"]) == ["BANK CHARGES", "D", "M", "POST"]
+    assert detect_service_codes([None, "", "  ", "85123A"]) == []
+
+
+def test_exclude_six_rows(small_data, columns):
+    """Sáu dòng có hai POST còn bốn; mặc định rỗng không loại và thống kê tiền đúng."""
+    data = pd.concat([small_data] * 3, ignore_index=True)
+    data["hang"] = ["A", "B", "POST", "POST", "A", "B"]
+    clean, stats = clean_orders(data, exclude_products=["POST"], **columns)
+    assert len(clean) == 4
+    assert stats.set_index("ly_do").loc["Mã dịch vụ hoặc điều chỉnh", "so_dong_bo"] == 2
+    assert len(clean_orders(data, **columns)[0]) == 6
+    summary = service_code_summary(data, product_col="hang", quantity_col="sl", price_col="gia", codes=["POST"])
+    assert summary.row_count.tolist() == [2] and summary.total_amount.tolist() == [35]
+
+
+@pytest.fixture
+def cancellation_data():
+    """Hai lần mua 10 và 5, rồi hủy 7; tất cả cùng khách/sản phẩm, đơn giá 2."""
+    return pd.DataFrame({"don": ["O1", "O2", "C3"], "khach": ["K"] * 3,
+                         "hang": ["P"] * 3, "ngay": ["2025-01-01", "2025-01-02", "2025-01-03"],
+                         "sl": [10, 5, -7], "gia": [2, 2, 2]})
+
+
+def test_cancel_reason_first(cancellation_data, columns):
+    """Dòng C âm phải được tính là đơn hủy trước khi xét số lượng không dương."""
+    _, stats = clean_orders(cancellation_data, **columns)
+    counts = stats.set_index("ly_do").so_dong_bo
+    assert counts["Đơn hủy"] == 1 and counts["Số lượng không dương"] == 0
+
+
+def test_net_lifo_hand_calculated(cancellation_data, columns):
+    """Hủy 7: dòng mua 5 bị hết, dòng mua 10 còn 8, thành tiền 16."""
+    before = cancellation_data.copy(deep=True)
+    clean, stats = clean_orders(cancellation_data, net_cancellations=True, **columns)
+    assert clean.don.tolist() == ["O1"] and clean.sl.tolist() == [8]
+    assert clean.line_total.tolist() == [16]
+    assert stats.set_index("ly_do").loc["Dòng mua bị hủy hết", "so_dong_bo"] == 1
+    info = stats.attrs["net_cancellations"]
+    assert info["partially_reduced_purchase_rows"] == 1 and info["matched_quantity"] == 7
+    assert info["matched_cancellation_rows"] == 1
+    assert stats.so_dong_bo.sum() + len(clean) == 3
+    pd.testing.assert_frame_equal(cancellation_data, before)
+
+
+def test_net_exceeds_available(cancellation_data, columns):
+    """Hủy 20 khi chỉ có 15 thì loại cả hai dòng mua, báo thiếu 5 đơn vị để ghép."""
+    data = cancellation_data.copy()
+    data.loc[2, "sl"] = -20
+    clean, stats = clean_orders(data, net_cancellations=True, **columns)
+    assert clean.empty
+    assert stats.set_index("ly_do").loc["Dòng mua bị hủy hết", "so_dong_bo"] == 2
+    assert stats.attrs["net_cancellations"]["unmatched_quantity"] == 5
+
+
+@pytest.mark.parametrize("column,value", [("ngay", "2024-12-31"), ("khach", "OTHER"), ("hang", "OTHER")])
+def test_net_never_matches_future_or_other_keys(cancellation_data, columns, column, value):
+    """Không đối trừ vào tương lai, khách khác, hoặc sản phẩm khác."""
+    data = cancellation_data.copy()
+    data.loc[2, column] = value
+    clean, stats = clean_orders(data, net_cancellations=True, **columns)
+    assert clean.sl.tolist() == [10, 5] and clean.line_total.sum() == 30
+    assert stats.attrs["net_cancellations"]["matched_cancellation_rows"] == 0
+
+
+def test_net_disabled_and_different_prices(cancellation_data, columns):
+    """False giữ nguyên mua gộp; True không ghép theo đơn giá và giữ giá dòng mua."""
+    original, _ = clean_orders(cancellation_data, **columns)
+    explicit, _ = clean_orders(cancellation_data, net_cancellations=False, **columns)
+    pd.testing.assert_frame_equal(original, explicit)
+    assert original.sl.tolist() == [10, 5]
+    data = cancellation_data.copy()
+    data.loc[0, "gia"], data.loc[2, "gia"] = 3, 99
+    clean, _ = clean_orders(data, net_cancellations=True, **columns)
+    assert clean.sl.tolist() == [8] and clean.line_total.tolist() == [24]
+
+
+def test_net_equal_timestamp_and_unsorted_rows(cancellation_data, columns):
+    """Thời điểm bằng nhau vẫn ghép được dù hủy đứng trước mua trong file."""
+    data = cancellation_data.assign(ngay="2025-01-01").iloc[[2, 0, 1]]
+    data.index = [7, 7, 7]
+    clean, _ = clean_orders(data, net_cancellations=True, **columns)
+    assert clean.don.tolist() == ["O1"] and clean.sl.tolist() == [8]
+
+
+def test_net_before_duplicate_removal(columns):
+    """Hai dòng mua 5 trùng nhau: đối trừ 7 trước bỏ trùng còn một dòng 3."""
+    data = pd.DataFrame({"don": ["O1", "O1", "C2"], "khach": ["K"] * 3,
+                         "hang": ["P"] * 3, "ngay": ["2025-01-01", "2025-01-01", "2025-01-02"],
+                         "sl": [5, 5, -7], "gia": [2, 2, 2]})
+    assert clean_orders(data, net_cancellations=True, drop_duplicates=True, **columns)[0].sl.tolist() == [3]

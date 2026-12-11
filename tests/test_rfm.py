@@ -5,7 +5,8 @@ import pandas as pd
 import pytest
 
 from src.rfm import (
-    calculate_rfm, choose_k, kmeans, normalize_rfm, silhouette_samples, silhouette_score, summarize_clusters,
+    calculate_rfm, choose_k, compare_rfm_normalizations, kmeans, normalize_rfm,
+    silhouette_samples, silhouette_score, summarize_clusters,
 )
 
 
@@ -312,7 +313,7 @@ def test_choose_k_two_separated_groups():
     """Hai nhóm rất xa nhau phải được chọn là k=2 thay vì chia nhỏ thêm."""
     data = [[0], [0.1], [0.2], [0.3], [10], [10.1], [10.2], [10.3]]
     table, best = choose_k(data, seed=42)
-    assert table.columns.tolist() == ["k", "silhouette", "inertia"]
+    assert table.columns.tolist() == ["k", "silhouette", "inertia", "smallest_cluster"]
     assert table["k"].tolist() == [2, 3, 4, 5, 6]
     assert best == 2
     assert table.loc[table["k"] == best, "silhouette"].iloc[0] == table["silhouette"].max()
@@ -440,3 +441,67 @@ def test_normalize_rfm_methods(method, expected):
     pd.testing.assert_frame_equal(rfm, before)
     if method == "minmax":
         np.testing.assert_allclose(normalize_rfm(rfm)[0], expected)
+
+
+def test_log_rfm_keeps_all_customers_and_original_values():
+    """Log1p giữ cả 0 và khách cực lớn; chỉ đổi thang đo, không xóa dòng."""
+    rfm = pd.DataFrame({"Recency": [0, 3, 99], "Frequency": [1, 3, 999], "Monetary": [0, 9, 99999]})
+    original = rfm.copy(deep=True)
+    normalized, params = normalize_rfm(rfm, "minmax", log_transform=True)
+    logged = np.log1p(rfm.to_numpy())
+    expected = (logged - logged.min(axis=0)) / (logged.max(axis=0) - logged.min(axis=0))
+    np.testing.assert_allclose(normalized, expected)
+    assert normalized.shape == (3, 3)
+    pd.testing.assert_frame_equal(rfm, original)
+
+
+def test_log_rfm_negative_values_not_silently_removed():
+    """Dữ liệu âm phải báo lỗi thay vì tự bỏ khách để lấy log."""
+    rfm = pd.DataFrame({"Recency": [1, 2], "Frequency": [1, 2], "Monetary": [-1, 100]})
+    with pytest.raises(ValueError, match="không âm"):
+        normalize_rfm(rfm, log_transform=True)
+
+
+def test_four_normalizations_include_minimum_cluster_size():
+    """Bốn tổ hợp có cùng số khách và cột cụm nhỏ nhất đúng nhãn K-Means."""
+    rfm = pd.DataFrame({"Recency": [1, 2, 20, 21, 90, 99],
+                        "Frequency": [10, 9, 4, 5, 1, 1], "Monetary": [500, 400, 200, 210, 50, 60]})
+    comparison = compare_rfm_normalizations(rfm, k_min=2, k_max=3)
+    assert len(comparison) == 8
+    assert comparison.n_customers.eq(6).all()
+    assert set(zip(comparison.normalization, comparison.log_transform)) == {
+        ("minmax", False), ("minmax", True), ("zscore", False), ("zscore", True),
+    }
+    for row in comparison.itertuples():
+        values, _ = normalize_rfm(rfm, row.normalization, log_transform=row.log_transform)
+        labels, _, inertia, _ = kmeans(values, row.k)
+        sizes = np.bincount(labels, minlength=row.k)
+        assert row.min_cluster_size == sizes.min()
+        assert row.max_cluster_size == sizes.max()
+        assert row.inertia == pytest.approx(inertia)
+
+
+def test_transform_log1p_formula():
+    """log1p rồi min-max biến 0,1,3 thành 0,0.5,1 vì ln4=2ln2."""
+    rfm = pd.DataFrame({"Recency": [0, 1, 3], "Frequency": [0, 1, 3], "Monetary": [0, 1, 3]})
+    actual, _ = normalize_rfm(rfm, transform="log1p")
+    np.testing.assert_allclose(actual, [[0] * 3, [0.5] * 3, [1] * 3])
+
+
+def test_choose_k_smallest_cluster():
+    """Bốn điểm 0 và một điểm 10, k=2, cụm nhỏ nhất có một điểm."""
+    table, _ = choose_k([[0], [0], [0], [0], [10]], k_min=2, k_max=2)
+    assert table.smallest_cluster.tolist() == [1]
+
+
+@pytest.mark.parametrize("values,clusters,expected_mean", [
+    ([1, 1, 1, 100], [0, 0, 0, 1], 1),
+    ([1, 3, 1, 1, 100], [0, 0, 1, 1, 1], 2),
+])
+def test_summary_reference_mean_and_median(values, clusters, expected_mean):
+    """Cụm nhỏ thấp hơn mean nhưng >= median; ví dụ mean=2 cần có thêm giá trị 3."""
+    rfm = pd.DataFrame({"Recency": values, "Frequency": [1] * len(values),
+                        "Monetary": values, "cluster": clusters})
+    assert summarize_clusters(rfm).loc[0, "R_mean"] == expected_mean
+    assert summarize_clusters(rfm).loc[0, "R_level"] == "thấp"
+    assert summarize_clusters(rfm, reference="median").loc[0, "R_level"] == "cao"
