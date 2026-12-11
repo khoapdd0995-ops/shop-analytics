@@ -55,6 +55,14 @@ def load_data(content, file_type):
     return read_orders(BytesIO(content), file_type=file_type)
 
 
+@st.cache_data(show_spinner=False, max_entries=3)
+def cached_churn_data(raw, mapping, options):
+    """Làm sạch riêng khi cần dự đoán, không dùng thông tin đối trừ hủy toàn kỳ."""
+    prediction_options = dict(options, net_cancellations=False)
+    clean, _ = clean_orders(raw, **mapping, **prediction_options)
+    return clean
+
+
 @st.cache_data(show_spinner=False, max_entries=5)
 def cached_choose_k(normalized, k_max, seed=42, method="minmax", log_transform=False):
     """Cache gồm cả phương pháp để đổi chuẩn hóa luôn tạo lần so sánh mới."""
@@ -586,16 +594,28 @@ def render_churn():
     """Điều phối dự đoán qua các hàm đã kiểm thử và giữ kết quả theo tham số."""
     st.divider()
     st.header("Dự đoán khách rời bỏ")
-    if "clean_data" not in st.session_state or st.session_state["clean_data"].empty:
+    if "raw_data" not in st.session_state or st.session_state["raw_data"].empty:
         clear_churn_results()
         st.info("Hãy chọn cột và bấm Làm sạch dữ liệu trước khi dự đoán khách rời bỏ.")
         return
-    clean = st.session_state["clean_data"]
     mapping = st.session_state["column_mapping"]
-    source = st.session_state["cleaning_signature"]
+    source = (st.session_state["cleaning_signature"], "khong_doi_tru_huy")
     if st.session_state.get("churn_source") != source:
         clear_churn_results()
         st.session_state["churn_source"] = source
+    st.caption("Dự đoán rời bỏ dùng dữ liệu chưa đối trừ đơn hủy, vì đối trừ dùng thông tin hủy đơn xảy ra sau ngày chốt. Dòng hủy chỉ bị bỏ, đơn mua vẫn tính.")
+    if not st.checkbox("Mở phần dự đoán khách rời bỏ", key="churn_enabled"):
+        return
+    try:
+        with st.spinner("Đang chuẩn bị dữ liệu riêng cho dự đoán..."):
+            options = dict(st.session_state["cleaning_options"], net_cancellations=False)
+            clean = cached_churn_data(st.session_state["raw_data"], mapping, options)
+        if clean.empty:
+            st.error("Không còn dòng hợp lệ trong bản dữ liệu riêng cho dự đoán. Hãy kiểm tra dữ liệu gốc và lựa chọn làm sạch.")
+            return
+    except Exception:
+        st.error("Không tạo được bản dữ liệu riêng cho dự đoán rời bỏ. Hãy kiểm tra dữ liệu gốc và lựa chọn làm sạch, rồi thử lại.")
+        return
     defaults = default_model_factories()
     try:
         initial_cutoff = default_cutoff(clean, date_col=mapping["date_col"])

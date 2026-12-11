@@ -1,4 +1,4 @@
-"""Bước 21B: đối chiếu cấu hình làm sạch, bốn tổ hợp RFM và mô hình cố định."""
+"""Bước 21C: đối chiếu A/B/C và dự đoán không đối trừ thông tin hủy tương lai."""
 
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -87,7 +87,7 @@ def overview(clean):
 
 def main():
     """Đối chiếu theo cấu hình đã chốt, không tự chọn cách chuẩn hóa hay tham số."""
-    print("BƯỚC 21B — ĐỐI TRỪ ĐƠN HỦY VÀ MÃ DỊCH VỤ; SEED 42", flush=True)
+    print("BƯỚC 21C — SO SÁNH A/B/C; DỰ ĐOÁN DÙNG C KHÔNG ĐỐI TRỪ; SEED 42", flush=True)
     raw = read_orders(PATH)
     print(f"Nguồn tại chỗ: {len(raw)} dòng, {len(raw.columns)} cột. Không tải hay sửa dữ liệu nguồn.")
     codes = detect_service_codes(raw.StockCode)
@@ -96,10 +96,11 @@ def main():
     print("Mã có chữ số như 85123A và C2 không tự bị loại theo quy tắc này; danh sách trong giao diện vẫn chỉnh được.")
     a, stats_a = clean_orders(raw, **COLUMNS, exclude_products=[], net_cancellations=False)
     b, stats_b = clean_orders(raw, **COLUMNS, exclude_products=codes, net_cancellations=True)
-    without_services, _ = clean_orders(raw, **COLUMNS, exclude_products=codes, net_cancellations=False)
-    show("A: như 21A (không đối trừ, không loại mã); B: đối trừ và loại mã được phát hiện", pd.DataFrame({"A": overview(a), "B": overview(b)}).T)
+    c, stats_c = clean_orders(raw, **COLUMNS, exclude_products=codes, net_cancellations=False)
+    show("A: không đối trừ/không loại mã; B: đối trừ/loại mã; C: không đối trừ/loại mã", pd.DataFrame({"A": overview(a), "B": overview(b), "C": overview(c)}).T)
     show("Lý do bỏ dòng cấu hình A", stats_a)
     show("Lý do bỏ dòng cấu hình B", stats_b)
+    show("Lý do bỏ dòng cấu hình C (dùng cho dự đoán)", stats_c)
     print("Đơn hủy được đếm trước số lượng không dương; dòng giảm một phần không phải dòng bị loại. Đối trừ chạy trước bỏ trùng, cùng khách/sản phẩm, ngày mua <= ngày hủy, giữ giá dòng mua.")
     info = stats_b.attrs["net_cancellations"]
     cancelled = raw.InvoiceNo.astype("string").str.startswith("C", na=False)
@@ -109,8 +110,8 @@ def main():
     print(f"Số dòng hủy khớp ít nhất một mua: {info['matched_cancellation_rows']}; tỉ lệ trên toàn bộ hủy có khách: {info['matched_cancellation_rows'] / denominator:.2%}.")
     print(f"Số dòng mua giảm một phần: {info['partially_reduced_purchase_rows']}; bị hủy hết: {info['fully_cancelled_purchase_rows']}.")
     print(f"Số lượng ghép được: {info['matched_quantity']:g}; chưa ghép được: {info['unmatched_quantity']:g}; dòng hủy không khớp: {info['unmatched_cancellation_rows']}.")
-    vanished = sorted(set(without_services.CustomerID) - set(b.CustomerID))
-    service_only = sorted(set(a.CustomerID) - set(without_services.CustomerID))
+    vanished = sorted(set(c.CustomerID) - set(b.CustomerID))
+    service_only = sorted(set(a.CustomerID) - set(c.CustomerID))
     print(f"Khách biến mất do mọi dòng mua còn hợp lệ sau loại mã bị hủy hết: {len(vanished)}; tối đa 10 mã: {', '.join(vanished[:10])}.")
     print(f"Khách chỉ còn mã dịch vụ nên bị loại riêng: {len(service_only)}; không gộp vào số khách mất vì hủy.")
 
@@ -133,15 +134,27 @@ def main():
                         rfm_b.assign(cluster=labels), reference="median"))
     print("Các nhãn cao/thấp so trung bình cụm với trung vị toàn bộ khách; không xóa khách ngoại lệ. Inertia khác thang đo không so trực tiếp.")
 
-    cutoff = default_cutoff(b, date_col="InvoiceDate", horizon_days=90)
-    dataset = build_churn_dataset(b, cutoff, **RFM_COLUMNS, product_col="StockCode", horizon_days=90)
-    print(f"\n4. KIỂM TRA CHÉO CẤU HÌNH B: chốt {cutoff.date()}, 90 ngày, {len(dataset)} khách có lịch sử; {int(dataset.churn.sum())} rời bỏ ({dataset.churn.mean():.2%}).")
+    cutoff = default_cutoff(c, date_col="InvoiceDate", horizon_days=90)
+    print(f"\n4. KIỂM TRA CHÉO: dùng chung ngày chốt {cutoff.date()}, 90 ngày, 5 fold, seed 42 và tham số mô hình cố định.")
     features = ["recency", "frequency", "monetary", "avg_order_value", "n_products", "tenure_days"]
-    folds, summary = cross_validate_models(dataset[features], dataset.churn, default_model_factories(42), n_splits=5, seed=42)
-    show("Trung bình và độ lệch chuẩn mẫu từng mô hình", summary[["model"] + [
+    results = {}
+    side_by_side = []
+    for configuration, clean in (("A", a), ("B", b), ("C", c)):
+        dataset = build_churn_dataset(clean, cutoff, **RFM_COLUMNS, product_col="StockCode", horizon_days=90)
+        print(f"Cấu hình {configuration}: {len(dataset)} khách; {int(dataset.churn.sum())} rời bỏ ({dataset.churn.mean():.2%}).", flush=True)
+        results[configuration] = cross_validate_models(
+            dataset[features], dataset.churn, default_model_factories(42), n_splits=5, seed=42)
+        current_summary = results[configuration][1].set_index("model")
+        columns = {"accuracy_mean": "Accuracy TB", "accuracy_std": "Độ lệch chuẩn", "folds_beating_baseline": "Số fold hơn mốc số đông"}
+        side_by_side.append(current_summary[list(columns)].rename(columns={
+            name: f"{configuration}: {label}" for name, label in columns.items()}))
+    show("SO SÁNH MÔ HÌNH A/B/C CẠNH NHAU (B chỉ để đối chiếu vì có rò rỉ)", pd.concat(side_by_side, axis=1).reset_index())
+    print("Mỗi cấu hình chia phân tầng trên tập khách của chính nó; trong mỗi cấu hình, mọi mô hình dùng cùng các fold. Tập khách A/B/C khác nhau nên chênh lệch không chỉ do đặc trưng.")
+    folds, summary = results["C"]
+    show("CẤU HÌNH C: trung bình và độ lệch chuẩn mẫu từng mô hình", summary[["model"] + [
         f"{metric}_{stat}" for metric in ("accuracy", "precision", "recall", "f1") for stat in ("mean", "std")]])
-    show("Ma trận nhầm lẫn và độ đo cộng dồn", summary[["model", "TP", "FP", "TN", "FN", "pooled_accuracy", "pooled_precision", "pooled_recall", "pooled_f1"]])
-    show("Kết luận so với mốc số đông", compare_with_baseline({
+    show("CẤU HÌNH C: ma trận nhầm lẫn và độ đo cộng dồn", summary[["model", "TP", "FP", "TN", "FN", "pooled_accuracy", "pooled_precision", "pooled_recall", "pooled_f1"]])
+    show("CẤU HÌNH C: kết luận so với mốc số đông", compare_with_baseline({
         name: folds.loc[folds.model == name].sort_values("fold").accuracy.tolist()
         for name in ("baseline", "DecisionTree", "RandomForest", "KNN")
     }, baseline_name="baseline"))
@@ -149,7 +162,9 @@ def main():
     if not allocations.empty:
         crossing = (pd.to_datetime(allocations.purchase_date) < cutoff) & (pd.to_datetime(allocations.cancellation_date) >= cutoff)
         print(f"\nLưu ý kiểm chứng thời gian: {int(crossing.sum())} lượt ghép đã trừ vào mua trước cutoff bằng hủy từ cutoff trở đi, tổng {allocations.loc[crossing, 'quantity'].sum():g} đơn vị.")
-        print("Bảng CV trên đối chiếu đúng cấu hình B đối trừ toàn kỳ theo yêu cầu. Để đánh giá dự báo tại ngày chốt, cần đối trừ theo dữ liệu biết được tại từng ngày chốt; không diễn giải bảng này như một kiểm chứng hoàn toàn không dùng thông tin tương lai.")
+        return_rows = allocations.loc[crossing, "cancellation_row"].astype(int)
+        print(f"Tương ứng {return_rows.nunique()} dòng hủy và {raw.iloc[return_rows.unique()].InvoiceNo.nunique()} mã đơn hủy khác nhau; 736 là số lượt ghép, không phải số mã đơn hủy.")
+        print("Cấu hình B chỉ là đối chứng có rò rỉ. Kết quả dự đoán chính dùng C: dòng hủy bị bỏ, đơn mua không bị sửa bởi các lần hủy trong tương lai.")
 
     print("\n5. ĐỐI CHIẾU TAY BỐN KHÁCH", flush=True)
     customer_text = raw.CustomerID.astype("string")
@@ -162,8 +177,8 @@ def main():
                 show(f"RFM {name}, ngày chốt {rfm.attrs['snapshot_date'].date()}", rfm.loc[[customer]])
             else:
                 print(f"Cấu hình {name}: khách {customer} không còn trong dữ liệu sạch.")
-    print("\nCẦN QUYẾT ĐỊNH: danh sách mã loại (quy tắc không chữ số chỉ là gợi ý); tổ hợp chuẩn hóa/log; đối trừ theo thời điểm nếu dùng cho backtest dự báo. Không đổi tham số mô hình hay chọn cách chuẩn hóa theo kết quả.")
-    print("KẾT THÚC BƯỚC 21B; KHÔNG CHẠY STREAMLIT, KHÔNG LÀM BƯỚC 20.", flush=True)
+    print("\nDự đoán dùng C, không đối trừ đơn hủy. Tổng quan/phân khúc/luật vẫn có thể dùng B. Danh sách mã loại và tổ hợp chuẩn hóa/log vẫn do người dùng quyết định; không chọn theo kết quả mô hình.")
+    print("KẾT THÚC BƯỚC 21C; KHÔNG CHẠY STREAMLIT, KHÔNG LÀM BƯỚC 20.", flush=True)
 
 
 if __name__ == "__main__":
