@@ -1,6 +1,10 @@
 """Đối chiếu bước 19 trên dữ liệu mẫu, không cần khởi động giao diện."""
 
 from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 
 from src.data import read_orders, clean_orders
 from src.churn import (
@@ -11,7 +15,7 @@ from src.churn import (
 
 def main():
     """Dừng khi lệch mốc bước 18 để phát hiện thay đổi thay vì sửa đáp án."""
-    path = Path(__file__).resolve().parent / "data" / "sample_orders.csv"
+    path = ROOT / "data" / "sample_orders.csv"
     clean, _ = clean_orders(
         read_orders(path), order_col="order_id", customer_col="customer_id",
         date_col="order_date", product_col="product_id", quantity_col="quantity",

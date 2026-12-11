@@ -54,6 +54,15 @@ def validate_columns(
         raise ValueError("Mỗi vai trò phải chọn một cột riêng, không chọn trùng cột.")
 
 
+def _identifier_text(value):
+    """Mã 17850.0 do ô trống phải thành '17850', còn mã chữ giữ nguyên."""
+    if pd.isna(value):
+        return pd.NA
+    if isinstance(value, (float, np.floating)) and np.isfinite(value) and value == int(value):
+        return str(int(value))
+    return str(value)
+
+
 def clean_orders(
     data, *, order_col, customer_col, date_col, product_col, quantity_col,
     price_col, total_col="line_total", cancel_prefix="C", date_format=None,
@@ -66,6 +75,7 @@ def clean_orders(
     total_col cho phép đặt tên cột thành tiền; không ghi đè cột đã tồn tại.
     date_format cho phép chỉ rõ định dạng ngày khi dữ liệu có thể gây nhầm lẫn.
     drop_duplicates chỉ bỏ dòng giống hoàn toàn trên dữ liệu gốc sau lọc lỗi.
+    Mã số thực nguyên chuyển thành chuỗi bỏ đuôi .0; mã chữ giữ nguyên.
     """
     validate_columns(
         data, order_col=order_col, customer_col=customer_col, date_col=date_col,
@@ -79,6 +89,8 @@ def clean_orders(
         raise ValueError("Tiền tố đơn hủy phải là chuỗi hoặc None.")
 
     result = data.copy(deep=True)
+    for column in (order_col, customer_col, product_col):
+        result[column] = result[column].map(_identifier_text).astype("string")
     result[date_col] = pd.to_datetime(
         result[date_col], errors="coerce", format=date_format or "mixed"
     )

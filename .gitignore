@@ -5,5 +5,5 @@ __pycache__/
 .pytest_cache/
 .pytest_tmp*/
 
-data/online_retail.csv
-data/Online Retail.xlsx
+data/*
+!data/sample_orders.csv

@@ -158,6 +158,29 @@ def test_explicit_date_format(small_data, columns):
     assert clean["ngay"].dt.strftime("%Y-%m-%d").tolist() == ["2025-02-01", "2025-04-03"]
 
 
+def test_float_customer_identifier_from_missing_cells(small_data, columns):
+    """Cột khách dạng float vì có ô trống phải giữ mã nguyên, bỏ khách thiếu."""
+    data = pd.concat([small_data, small_data.iloc[[0]]], ignore_index=True)
+    data["khach"] = [17850.0, 17851.0, float("nan")]
+    clean, stats = clean_orders(data, **columns)
+    assert clean["khach"].tolist() == ["17850", "17851"]
+    assert stats.set_index("ly_do").loc["Thiếu mã khách", "so_dong_bo"] == 1
+
+
+def test_identifiers_keep_letters_and_normalize_numeric_values(small_data, columns):
+    """Giữ C001/C536379/85123A nguyên chuỗi, mã số thực nguyên bỏ đuôi .0."""
+    data = small_data.copy()
+    data["khach"] = ["C001", 17850.0]
+    data["don"] = ["C536379", 536365.0]
+    data["hang"] = ["85123A", 12345.0]
+    before = data.copy(deep=True)
+    clean, _ = clean_orders(data, cancel_prefix=None, **columns)
+    assert clean["khach"].tolist() == ["C001", "17850"]
+    assert clean["don"].tolist() == ["C536379", "536365"]
+    assert clean["hang"].tolist() == ["85123A", "12345"]
+    pd.testing.assert_frame_equal(data, before)
+
+
 def test_data_quality_report():
     """Bốn dòng có y thiếu 1/4 và một dòng lặp, không tính lần đầu."""
     data = pd.DataFrame({"x": ["A", "A", "B", "C"], "y": [1, 1, None, 3]})
