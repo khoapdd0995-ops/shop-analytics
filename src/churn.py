@@ -748,14 +748,14 @@ def cross_validate_models(X, y, model_factories, n_splits=5, seed=42):
         summary.update(pooled_matrix)
         summary.update({f"pooled_{key}": value for key, value in classification_metrics(pooled_matrix).items()})
         summary["folds_beating_baseline"] = (
-            int(np.count_nonzero(records.accuracy.to_numpy() > baseline.reindex(records.fold).to_numpy()))
+            _count_baseline_wins(records.accuracy.to_numpy(), baseline.reindex(records.fold).to_numpy())
             if baseline is not None else pd.NA
         )
         summary_rows.append(summary)
     return by_fold, pd.DataFrame(summary_rows)
 
 
-def default_model_factories(seed=42):
+def default_model_factories(seed=42, *, max_depth=3, n_estimators=25, k=5):
     """Bốn mô hình với tham số cố định trước, không chọn theo kết quả kiểm tra chéo.
 
     KNN dùng min-max bên trong fit của từng fold, tránh rò rỉ thông tin test.
@@ -765,7 +765,74 @@ def default_model_factories(seed=42):
         raise ValueError("Seed phải là số nguyên không âm.")
     return {
         "baseline": lambda: MajorityClassifier(),
-        "DecisionTree": lambda: DecisionTree(max_depth=3, seed=seed),
-        "RandomForest": lambda: RandomForest(n_estimators=25, max_depth=3, seed=seed),
-        "KNN": lambda: KNNClassifier(k=5, weights="uniform", normalization="minmax"),
+        "DecisionTree": lambda: DecisionTree(max_depth=max_depth, seed=seed),
+        "RandomForest": lambda: RandomForest(n_estimators=n_estimators, max_depth=max_depth, seed=seed),
+        "KNN": lambda: KNNClassifier(k=k, weights="uniform", normalization="minmax"),
     }
+
+
+def _count_baseline_wins(accuracies, baseline):
+    """So đúng từng fold, chỉ tính thắng khi accuracy lớn hơn để không tính hòa."""
+    return int(np.count_nonzero(np.asarray(accuracies) > np.asarray(baseline)))
+
+
+def compare_with_baseline(fold_accuracies, baseline_name="Baseline", win_ratio=0.8):
+    """Xét cả trung bình và số fold thắng để tránh kết luận từ một fold may mắn."""
+    if not isinstance(fold_accuracies, dict) or baseline_name not in fold_accuracies:
+        raise ValueError("Thiếu baseline trong bảng accuracy theo fold.")
+    if (isinstance(win_ratio, (bool, np.bool_))
+            or not isinstance(win_ratio, (int, float, np.number))
+            or not 0 < win_ratio <= 1):
+        raise ValueError("win_ratio phải lớn hơn 0 và nhỏ hơn hoặc bằng 1.")
+    arrays = {}
+    for name, values in fold_accuracies.items():
+        array = _numeric_array(values, "Danh sách accuracy theo fold")
+        if array.ndim != 1 or ((array < 0) | (array > 1)).any():
+            raise ValueError("Accuracy phải là danh sách một chiều có giá trị từ 0 đến 1.")
+        arrays[name] = array
+    baseline = arrays[baseline_name]
+    if any(len(values) != len(baseline) for values in arrays.values()):
+        raise ValueError("Số fold của các mô hình phải bằng nhau.")
+    baseline_mean = summarize_values(baseline)[0]
+    rows = []
+    for name, values in arrays.items():
+        if name == baseline_name:
+            continue
+        mean = summarize_values(values)[0]
+        wins = _count_baseline_wins(values, baseline)
+        verdict = ("Không hơn baseline" if mean <= baseline_mean else
+                   "Hơn baseline" if wins / len(baseline) >= win_ratio else
+                   "Chưa chắc hơn baseline")
+        rows.append(dict(model=name, mean_accuracy=mean, baseline_mean=baseline_mean,
+                         diff=mean - baseline_mean, wins=wins, folds=len(baseline), verdict=verdict))
+    return pd.DataFrame(rows, columns=[
+        "model", "mean_accuracy", "baseline_mean", "diff", "wins", "folds", "verdict",
+    ])
+
+
+def ranking_stability(mean_accuracy_by_seed, baseline_name="Baseline"):
+    """So các seed và loại baseline khi chọn mô hình tốt nhất để thấy độ ổn định.
+
+    Trả (bảng accuracy có chỉ mục seed, Series best_model, consistent, Series spread).
+    Khi hòa, tên mô hình theo thứ tự chữ cái quyết định kết quả tái lập.
+    """
+    if not isinstance(mean_accuracy_by_seed, dict) or not mean_accuracy_by_seed:
+        raise ValueError("Bảng accuracy theo seed không được rỗng.")
+    models = None
+    for values in mean_accuracy_by_seed.values():
+        if not isinstance(values, dict) or not values:
+            raise ValueError("Mỗi seed cần tập mô hình không rỗng.")
+        if models is None:
+            models = set(values)
+        if set(values) != models:
+            raise ValueError("Các seed phải có cùng tập mô hình.")
+        array = _numeric_array(list(values.values()), "Accuracy theo seed")
+        if ((array < 0) | (array > 1)).any():
+            raise ValueError("Accuracy phải nằm trong khoảng từ 0 đến 1.")
+    candidates = sorted(models - {baseline_name})
+    if not candidates:
+        raise ValueError("Cần ít nhất một mô hình khác baseline để xếp hạng.")
+    table = pd.DataFrame.from_dict(mean_accuracy_by_seed, orient="index").rename_axis("seed")
+    best_model = table[candidates].idxmax(axis=1).rename("best_model")
+    spread = (table.max() - table.min()).rename("spread")
+    return table, best_model, bool(best_model.nunique() == 1), spread

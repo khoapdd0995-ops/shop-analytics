@@ -18,6 +18,11 @@ from src.rfm import calculate_rfm, choose_k, kmeans, normalize_rfm, summarize_cl
 from src.rules import (
     apriori, association_rules, build_baskets, format_itemset, rules_for_product,
 )
+from src.churn import (
+    build_churn_dataset, default_cutoff, default_model_factories,
+    cross_validate_models, compare_with_baseline, ranking_stability,
+)
+from src.ml import stratified_kfold_indices
 
 
 ROLES = {
@@ -101,6 +106,14 @@ def clear_clean_data():
     st.session_state.pop("rfm_snapshot_date", None)
     clear_association_results()
     st.session_state.pop("rules_product_column", None)
+    clear_churn_results()
+
+
+def clear_churn_results():
+    """Xóa kết quả và điều khiển khi dữ liệu đổi để không dùng nhầm lịch sử khách."""
+    for key in list(st.session_state):
+        if key.startswith("churn_"):
+            st.session_state.pop(key, None)
 
 
 def render_overview():
@@ -492,6 +505,187 @@ def render_association():
     st.caption("Luật có nhiều sản phẩm ở vế trái chỉ áp dụng khi đơn đã có đủ các sản phẩm đó, không chỉ riêng sản phẩm đang chọn.")
 
 
+CHURN_MODEL_LABELS = {
+    "baseline": "Baseline", "DecisionTree": "Cây quyết định",
+    "RandomForest": "Rừng ngẫu nhiên", "KNN": "K láng giềng gần nhất",
+}
+
+
+def churn_comparison_table(by_fold, summary):
+    """Chỉ định dạng bảng; kết luận và số fold thắng được tính trong module churn."""
+    compared = compare_with_baseline({
+        name: by_fold.loc[by_fold.model == name].sort_values("fold").accuracy.tolist()
+        for name in CHURN_MODEL_LABELS
+    }, baseline_name="baseline").set_index("model")
+    display = summary.set_index("model").reindex(CHURN_MODEL_LABELS).copy()
+    display["Số fold hơn baseline"] = [
+        "—" if name == "baseline" else f"{compared.loc[name, 'wins']}/{compared.loc[name, 'folds']}"
+        for name in display.index
+    ]
+    display["Kết luận"] = [
+        "Mốc so sánh" if name == "baseline" else compared.loc[name, "verdict"]
+        for name in display.index
+    ]
+    display.index = display.index.map(CHURN_MODEL_LABELS)
+    return display[["accuracy_mean", "accuracy_std", "precision_mean", "recall_mean", "f1_mean",
+                    "Số fold hơn baseline", "Kết luận"]].rename(columns={
+        "accuracy_mean": "Accuracy trung bình theo fold", "accuracy_std": "Độ lệch chuẩn",
+        "precision_mean": "Độ chính xác (Precision)", "recall_mean": "Độ bao phủ (Recall)",
+        "f1_mean": "Điểm F1",
+    }).rename_axis("Mô hình").reset_index()
+
+
+def render_churn():
+    """Điều phối dự đoán qua các hàm đã kiểm thử và giữ kết quả theo tham số."""
+    st.divider()
+    st.header("Dự đoán khách rời bỏ")
+    if "clean_data" not in st.session_state or st.session_state["clean_data"].empty:
+        clear_churn_results()
+        st.info("Hãy chọn cột và bấm Làm sạch dữ liệu trước khi dự đoán khách rời bỏ.")
+        return
+    clean = st.session_state["clean_data"]
+    mapping = st.session_state["column_mapping"]
+    source = st.session_state["cleaning_signature"]
+    if st.session_state.get("churn_source") != source:
+        clear_churn_results()
+        st.session_state["churn_source"] = source
+    defaults = default_model_factories()
+    try:
+        initial_cutoff = default_cutoff(clean, date_col=mapping["date_col"])
+    except ValueError as error:
+        st.error(str(error))
+        return
+    with st.form("churn_parameters"):
+        cutoff = st.date_input("Ngày chốt", value=initial_cutoff.date(), key="churn_cutoff")
+        horizon = st.number_input("Số ngày quan sát sau ngày chốt", 7, 365, 90, key="churn_horizon")
+        n_splits = st.number_input("Số fold", 3, 10, 5, key="churn_folds")
+        seed = st.number_input("Seed (hạt giống ngẫu nhiên)", 0, 2147483647, 42, key="churn_seed")
+        depth = st.number_input("Độ sâu tối đa của cây và rừng", 1, 20,
+                                defaults["DecisionTree"]().max_depth, key="churn_depth")
+        trees = st.number_input("Số cây của rừng (tối đa 100)", 1, 100,
+                                defaults["RandomForest"]().n_estimators, key="churn_trees")
+        k = st.number_input("Số láng giềng k của KNN", 1, 25, defaults["KNN"]().k, key="churn_k")
+        run = st.form_submit_button("Chạy kiểm tra chéo", type="primary")
+    cutoff = pd.Timestamp(cutoff)
+    end = cutoff + pd.Timedelta(days=horizon)
+    st.caption(
+        f"Đặc trưng chỉ lấy từ đơn trước {cutoff:%d/%m/%Y}. Rời bỏ (lớp dương = 1) là "
+        f"không mua trong {horizon} ngày từ {cutoff:%d/%m/%Y} đến {(end - pd.Timedelta(days=1)):%d/%m/%Y}; "
+        "có mua trong khoảng này là ở lại (0)."
+    )
+    if end > clean[mapping["date_col"]].max().normalize() + pd.Timedelta(days=1):
+        st.warning("Cửa sổ quan sát vượt quá ngày đơn cuối trong dữ liệu; nhãn rời bỏ có thể chỉ do dữ liệu hết. Hãy chọn ngày chốt sớm hơn hoặc bổ sung dữ liệu.")
+    try:
+        dataset = build_churn_dataset(
+            clean, cutoff, **{role: mapping[role] for role in
+                              ("customer_col", "order_col", "date_col", "product_col")},
+            total_col=st.session_state["cleaning_options"]["total_col"], horizon_days=horizon,
+        )
+        y = dataset["churn"]
+        X = dataset.drop(columns=[mapping["customer_col"], "churn"])
+        count, departed = len(y), int(y.sum())
+        for panel, label, value in zip(st.columns(4),
+                ["Số khách", "Số khách rời bỏ", "Số khách ở lại", "Tỉ lệ rời bỏ"],
+                [count, departed, count - departed, f"{departed / count:.1%}"]):
+            panel.metric(label, value)
+        if count < 100:
+            st.warning(f"Dữ liệu chỉ có {count} khách, kết quả dao động mạnh")
+        if count > 3000:
+            st.warning("Có trên 3000 khách, kiểm tra chéo và kiểm tra nhiều seed có thể chạy chậm.")
+        folds = stratified_kfold_indices(y, n_splits=n_splits, seed=seed)
+        if min(len(test) for _, test in folds) < 20:
+            st.warning("Có fold kiểm tra dưới 20 khách; độ đo có thể dao động mạnh.")
+        if k > min(len(train) for train, _ in folds):
+            st.error("k của KNN lớn hơn số khách train nhỏ nhất. Hãy giảm k.")
+            return
+    except ValueError as error:
+        st.error(str(error))
+        return
+    signature = (source, str(cutoff), horizon, n_splits, seed, depth, trees, k)
+    cache = st.session_state.setdefault("churn_results", {})
+    if run and signature not in cache:
+        try:
+            with st.spinner("Đang kiểm tra chéo; Random Forest có thể mất vài chục giây..."):
+                cache[signature] = cross_validate_models(
+                    X, y, default_model_factories(seed, max_depth=depth, n_estimators=trees, k=k),
+                    n_splits=n_splits, seed=seed,
+                )
+        except ValueError as error:
+            st.error(str(error))
+            return
+        except Exception:
+            st.error("Không thể kiểm tra chéo. Hãy kiểm tra dữ liệu và giảm độ sâu hoặc số cây.")
+            return
+    with st.expander("Cách đọc kết quả"):
+        st.write(
+            "Baseline luôn đoán lớp đa số trong tập train. Cần xem số fold hơn baseline và độ lệch chuẩn "
+            "để biết kết quả có đều giữa các lần kiểm tra hay chỉ cao ở một fold. "
+            "Khi lớp rời bỏ là đa số, baseline có recall bằng 1 nên F1 có thể cao; cần xem cả ma trận "
+            "nhầm lẫn để biết có đoán được khách ở lại không. Dữ liệu càng ít thì kết quả càng dao động."
+        )
+    if signature not in cache:
+        st.info("Xem tóm tắt dữ liệu rồi bấm Chạy kiểm tra chéo để so sánh mô hình.")
+        return
+    by_fold, summary = cache[signature]
+    display = churn_comparison_table(by_fold, summary)
+    st.dataframe(display, hide_index=True)
+    if not display["Kết luận"].eq("Hơn baseline").any():
+        st.warning("Chưa có mô hình nào hơn baseline một cách đáng tin; không nên dùng kết quả này để ra quyết định.")
+    st.download_button("Tải bảng so sánh CSV", display.to_csv(index=False).encode("utf-8-sig"),
+                       file_name="so_sanh_roi_bo.csv", mime="text/csv", key="churn_download")
+    selected = st.selectbox("Mô hình xem ma trận nhầm lẫn", list(CHURN_MODEL_LABELS),
+                            format_func=CHURN_MODEL_LABELS.get, key="churn_matrix_model")
+    record = summary.set_index("model").loc[selected]
+    matrix = pd.DataFrame([[record.TN, record.FP], [record.FN, record.TP]],
+                          index=["Ở lại", "Rời bỏ"], columns=["Ở lại", "Rời bỏ"])
+    st.dataframe(matrix.rename_axis(index="Thực tế", columns="Dự đoán"))
+    st.caption("Ma trận cộng dồn qua các fold, hàng là thực tế, cột là dự đoán; Rời bỏ là lớp dương. Accuracy cộng dồn có thể lệch nhẹ accuracy trung bình theo fold vì các fold có kích thước khác nhau.")
+    chart = go.Figure()
+    for index, (name, label) in enumerate(CHURN_MODEL_LABELS.items()):
+        records = by_fold.loc[by_fold.model == name].sort_values("fold")
+        chart.add_trace(go.Scatter(x=records.fold, y=records.accuracy, name=label, mode="lines+markers",
+                                  line=dict(color="gray" if name == "baseline" else CLUSTER_COLORS[index - 1],
+                                            dash="dash" if name == "baseline" else "solid")))
+    chart.update_layout(title="Accuracy theo từng fold", xaxis_title="Fold kiểm tra", yaxis_title="Accuracy (tỉ lệ đoán đúng)")
+    chart.update_xaxes(tickmode="linear", tick0=1, dtick=1)
+    st.plotly_chart(chart, use_container_width=True)
+    with st.expander("Kiểm tra độ ổn định theo seed"):
+        with st.form("churn_stability_form"):
+            n_seeds = st.number_input("Số seed liên tiếp cần kiểm tra", 3, 5, 3, key="churn_n_seeds")
+            stability_run = st.form_submit_button("Chạy kiểm tra độ ổn định")
+        stability_cache = st.session_state.setdefault("churn_stability_results", {})
+        stability_key = (signature, n_seeds)
+        if stability_run:
+            try:
+                with st.spinner("Đang kiểm tra nhiều seed; Random Forest có thể mất vài chục giây cho mỗi seed..."):
+                    means = {}
+                    for current_seed in range(seed, seed + n_seeds):
+                        current_key = signature[:4] + (current_seed,) + signature[5:]
+                        if current_key not in cache:
+                            cache[current_key] = cross_validate_models(
+                                X, y, default_model_factories(current_seed, max_depth=depth, n_estimators=trees, k=k),
+                                n_splits=n_splits, seed=current_seed,
+                            )
+                        means[current_seed] = cache[current_key][1].set_index("model").accuracy_mean.to_dict()
+                    stability_cache[stability_key] = ranking_stability(means, baseline_name="baseline")
+            except ValueError as error:
+                st.error(str(error))
+            except Exception:
+                st.error("Không thể kiểm tra độ ổn định. Hãy thử giảm số cây hoặc độ sâu.")
+        if stability_key in stability_cache:
+            table, best, consistent, spread = stability_cache[stability_key]
+            shown = table.rename(columns=CHURN_MODEL_LABELS).rename_axis("Seed")
+            shown["Mô hình tốt nhất"] = best.map(CHURN_MODEL_LABELS)
+            st.dataframe(shown)
+            st.dataframe(spread.rename_axis("Mô hình").reset_index().assign(
+                model=lambda frame: frame["Mô hình"].map(CHURN_MODEL_LABELS)
+            )[["model", "spread"]].rename(columns={"model": "Mô hình", "spread": "Khoảng dao động (spread)"}), hide_index=True)
+            if not consistent:
+                st.warning("Mô hình tốt nhất thay đổi khi đổi cách chia fold, nên không kết luận mô hình nào tốt nhất.")
+            else:
+                st.info("Mô hình đứng đầu giống nhau ở các seed đã kiểm tra; vẫn cần xem kết luận so với baseline.")
+
+
 def main():
     """Điều phối giao diện, dùng module data cho toàn bộ xử lý dữ liệu."""
     st.set_page_config(page_title="Dữ liệu đơn hàng", layout="wide")
@@ -603,6 +797,7 @@ def main():
         })
         clear_segmentation()
         clear_association_results()
+        clear_churn_results()
         st.session_state.pop("rules_product_column", None)
 
     if "clean_data" in st.session_state:
@@ -632,6 +827,7 @@ if __name__ == "__main__":
         render_overview()
         render_segmentation()
         render_association()
+        render_churn()
     except Exception:
         clear_clean_data()
         st.error("Không thể hiển thị dữ liệu hiện tại. Hãy kiểm tra file và các cột đã chọn, sau đó tải lại.")

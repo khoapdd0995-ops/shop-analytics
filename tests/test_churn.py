@@ -7,7 +7,7 @@ import pytest
 from src.churn import (
     DecisionTree, KNNClassifier, MajorityClassifier, RandomForest, bootstrap_indices,
     build_churn_dataset, cross_validate_models, default_cutoff, default_model_factories,
-    gini_impurity, majority_vote, summarize_values,
+    gini_impurity, majority_vote, summarize_values, compare_with_baseline, ranking_stability,
 )
 from src.ml import (
     classification_metrics, confusion_matrix, fit_minmax, fit_zscore,
@@ -925,6 +925,90 @@ def test_default_factories_and_seed_reproducibility():
     repeated = cross_validate_models(X, y, default_model_factories(43), seed=43)
     for left, right in zip(first, repeated):
         pd.testing.assert_frame_equal(left, right)
+
+
+def test_compare_baseline_hand_calculated():
+    """Các ví dụ tính tay phân biệt thắng đều, trung bình thấp và thắng thiếu ổn định."""
+    result = compare_with_baseline({
+        "Baseline": [0.6] * 5, "A": [0.7] * 4 + [0.5],
+        "B": [0.7, 0.7, 0.5, 0.5, 0.5], "C": [0.9, 0.9, 0.5, 0.5, 0.5],
+    }).set_index("model")
+    assert result.mean_accuracy.tolist() == pytest.approx([0.66, 0.58, 0.66])
+    assert result.baseline_mean.tolist() == pytest.approx([0.6] * 3)
+    assert result["diff"].tolist() == pytest.approx([0.06, -0.02, 0.06])
+    assert result.wins.tolist() == [4, 2, 2]
+    assert result.folds.tolist() == [5] * 3
+    assert result.verdict.tolist() == ["Hơn baseline", "Không hơn baseline", "Chưa chắc hơn baseline"]
+    variable = compare_with_baseline({
+        "mốc": [0.5, 0.6, 0.7, 0.6, 0.6], "A": [0.6, 0.6, 0.6, 0.7, 0.7],
+    }, baseline_name="mốc").iloc[0]
+    assert variable.mean_accuracy == pytest.approx(0.64)
+    assert variable.baseline_mean == pytest.approx(0.6)
+    assert variable.wins == 3 and variable.verdict == "Chưa chắc hơn baseline"
+    tied = compare_with_baseline({"Baseline": [0.5, 0.5], "A": [0.6, 0.4]}).iloc[0]
+    assert tied.verdict == "Không hơn baseline"
+    assert compare_with_baseline({"Baseline": [0.5] * 2, "A": [0.8, 0.4]}, win_ratio=0.5).iloc[0].verdict == "Hơn baseline"
+
+
+@pytest.mark.parametrize("values,ratio,message", [
+    ({}, 0.8, "Thiếu baseline"), ({"A": [0.5]}, 0.8, "Thiếu baseline"),
+    ({"Baseline": []}, 0.8, "rỗng"), ({"Baseline": [0.5], "A": []}, 0.8, "rỗng"),
+    ({"Baseline": [0.5], "A": [0.5, 0.6]}, 0.8, "Số fold"),
+    *[({"Baseline": [0.5]}, ratio, "win_ratio") for ratio in [0, -1, 1.01, float("nan"), True]],
+])
+def test_compare_baseline_invalid(values, ratio, message):
+    """Báo lỗi rõ khi không thể so từng fold hoặc ngưỡng thắng sai."""
+    with pytest.raises(ValueError, match=message):
+        compare_with_baseline(values, win_ratio=ratio)
+
+
+def test_compare_uses_same_win_definition_as_cross_validation():
+    """Hai bảng cùng đếm thắng nghiêm ngặt trên đúng thứ tự fold."""
+    folds, summary = cross_validate_models(np.arange(20).reshape(-1, 1), [0] * 10 + [1] * 10,
+                                           default_model_factories())
+    compared = compare_with_baseline({name: group.sort_values("fold").accuracy.tolist()
+                                     for name, group in folds.groupby("model")}, baseline_name="baseline")
+    for row in compared.itertuples():
+        assert row.wins == summary.set_index("model").loc[row.model, "folds_beating_baseline"]
+
+
+def test_ranking_stability_hand_calculated():
+    """Tính tay khoảng dao động và xác nhận chọn mô hình ngoài baseline."""
+    values = {42: {"A": 0.67, "B": 0.57}, 43: {"A": 0.70, "B": 0.55},
+              44: {"A": 0.77, "B": 0.675}}
+    table, best, consistent, spread = ranking_stability(values)
+    assert table.index.tolist() == [42, 43, 44]
+    assert table.loc[43, "A"] == 0.70
+    assert best.tolist() == ["A"] * 3 and consistent is True
+    assert spread.to_dict() == pytest.approx({"A": 0.10, "B": 0.125})
+    assert ranking_stability({1: {"A": 0.6, "B": 0.7}, 2: {"A": 0.7, "B": 0.6}})[2] is False
+    table, best, consistent, spread = ranking_stability({
+        1: {"B": 0.7, "A": 0.7, "Baseline": 0.9},
+        2: {"A": 0.7, "Baseline": 1.0, "B": 0.7},
+    })
+    assert best.tolist() == ["A", "A"] and consistent
+    assert "Baseline" in table and spread["Baseline"] == pytest.approx(0.1)
+
+
+@pytest.mark.parametrize("values,message", [
+    ({}, "rỗng"), ({1: {}}, "rỗng"),
+    ({1: {"A": 0.6}, 2: {"B": 0.7}}, "cùng tập mô hình"),
+    ({1: {"Baseline": 0.6}}, "khác baseline"),
+])
+def test_ranking_stability_invalid(values, message):
+    """Không xếp hạng khi thiếu dữ liệu hoặc so các tập mô hình khác nhau."""
+    with pytest.raises(ValueError, match=message):
+        ranking_stability(values)
+
+
+def test_default_factories_custom_parameters():
+    """Tham số giao diện được chuyển vào mô hình mà không đổi cấu hình KNN."""
+    factories = default_model_factories(seed=7, max_depth=2, n_estimators=9, k=3)
+    assert factories["DecisionTree"]().max_depth == 2
+    forest = factories["RandomForest"]()
+    assert (forest.max_depth, forest.n_estimators, forest.seed) == (2, 9, 7)
+    assert factories["KNN"]().k == 3
+    assert factories["KNN"]().normalization == "minmax"
 
 
 @pytest.mark.parametrize("factories,message", [
