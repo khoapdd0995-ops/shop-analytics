@@ -241,3 +241,20 @@ def test_churn_criterion_form_defaults_gini_and_keeps_separate_cache():
     cache = at.session_state["churn_results"]
     assert {key[-1] for key in cache} == {"gini", "entropy"}
     pd.testing.assert_frame_equal(cache[original_key][1], original_gini)
+
+
+def test_sidebar_real_sample_selection_preserves_small_default():
+    """Vẫn mặc định tải file/mẫu nhỏ; đổi mẫu thật không dùng nhầm dữ liệu cũ."""
+    from streamlit.testing.v1 import AppTest
+    at = AppTest.from_file(str(app.Path(app.__file__)), default_timeout=60).run()
+    assert not at.checkbox[0].value
+    at.checkbox[0].check().run()
+    assert at.selectbox(key="sample_file").value == "sample_orders.csv"
+    real_path = app.Path(app.__file__).parent / "data" / "online_retail_sample.csv"
+    if real_path.is_file():
+        at.selectbox(key="sample_file").select("online_retail_sample.csv").run()
+        assert not at.exception and not at.error
+        assert at.session_state["input_signature"][0] == "online_retail_sample.csv"
+        assert any("online_retail_sample.csv" in item.value for item in at.caption)
+    else:
+        assert "online_retail_sample.csv" not in at.selectbox(key="sample_file").options

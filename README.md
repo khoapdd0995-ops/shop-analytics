@@ -23,8 +23,9 @@
 ### 2.1. Nguồn dữ liệu
 
 - `data/sample_orders.csv`: dữ liệu mẫu nhỏ, **40 khách**, chỉ để chạy thử. Dữ liệu được dựng quá sạch; ở cấu hình chạy thử, các luật thu được có confidence 1.0, không phản ánh độ khó của dữ liệu thật.
+- `data/online_retail_sample.csv`: dữ liệu thật rút gọn, lấy **10% khách**, **seed 42**, gồm **437 khách, 60.863 dòng**. Giữ tất cả dòng của khách được chọn, kể cả đơn hủy; lấy thêm cùng tỉ lệ các dòng thiếu mã khách. File được giữ trong Git để clone xong có thể chạy thử dữ liệu thật. **Các bảng số liệu trong README vẫn tính trên bộ dữ liệu đầy đủ**, không phải mẫu này.
 - **Online Retail**: 541.909 dòng, 8 cột, từ **01/12/2010 đến 09/12/2011**. Nguồn gốc: **Dr Daqing Chen, London South Bank University**, đăng trên [UCI Machine Learning Repository](https://archive.ics.uci.edu/dataset/352/online-retail). Bản dùng để tải là [bản trên Kaggle của tunguz](https://www.kaggle.com/datasets/tunguz/online-retail), ghi giấy phép CC0; trang UCI gốc ghi CC BY 4.0. Giữ thông tin nguồn khi sử dụng dữ liệu.
-- Người dùng **tự tải** dữ liệu thật. Giao diện nhận CSV hoặc XLSX; script so sánh đọc `data/online_retail.csv` với các cột InvoiceNo, StockCode, Description, Quantity, InvoiceDate, UnitPrice, CustomerID, Country. File thật **không đưa vào Git**, đã nằm trong `.gitignore`; chỉ file mẫu được giữ lại.
+- Người dùng **tự tải bộ dữ liệu đầy đủ**. Giao diện nhận CSV hoặc XLSX; script so sánh đọc `data/online_retail.csv` với các cột InvoiceNo, StockCode, Description, Quantity, InvoiceDate, UnitPrice, CustomerID, Country. File đầy đủ **không đưa vào Git**, đã nằm trong `.gitignore`; hai file mẫu `sample_orders.csv` và `online_retail_sample.csv` được giữ lại.
 
 Trích dẫn: Chen, D. (2015). *Online Retail* [Dataset]. UCI Machine Learning Repository. [https://doi.org/10.24432/C5BW33](https://doi.org/10.24432/C5BW33)
 
@@ -59,7 +60,12 @@ requirements.txt
 src/            Đọc/làm sạch, thống kê, chuẩn hóa, RFM, luật, dự đoán
 tests/          Ví dụ nhỏ tính tay và kiểm thử hồi quy
 scripts/        Chạy đối chiếu, benchmark trên dữ liệu thật
+    prepare_online_retail.py  Chuyển CSV Kaggle/XLSX UCI về CSV UTF-8 chuẩn
+    make_real_sample.py       Lấy mẫu theo khách, giữ trọn lịch sử mua/hủy
 data/           File mẫu; dữ liệu thật và báo cáo cục bộ bị Git bỏ qua
+    sample_orders.csv        Đơn hàng giả để kiểm tra bằng tay
+    online_retail_sample.csv Dữ liệu thật rút gọn được giữ trong Git
+    online_retail.csv        Bộ đầy đủ tự tải, bị Git bỏ qua
 docs/images/    Ảnh minh họa giao diện
 ```
 
@@ -199,7 +205,7 @@ py -m venv .venv
 .\.venv\Scripts\python.exe -m streamlit run app.py
 ```
 
-Chọn **Dùng file mẫu data/sample_orders.csv** hoặc tải CSV/Excel dữ liệu thật. Với Online Retail, chọn:
+Để tải file, giữ ô **Dùng dữ liệu mẫu** ở trạng thái bỏ chọn. Để chạy thử ngay, bật ô này rồi chọn **Mẫu nhỏ (40 khách)** hoặc **Mẫu dữ liệu thật rút gọn** trong ô **Chọn file mẫu**; mặc định vẫn là mẫu nhỏ. Lựa chọn mẫu thật chỉ xuất hiện khi file tồn tại. Với Online Retail, chọn:
 
 | Vai trò | Cột/lựa chọn |
 | --- | --- |
@@ -216,7 +222,7 @@ Bấm **Làm sạch dữ liệu**, rồi **Phân cụm** để xem nhóm khách.
 
 ### C. Chạy test và kiểm tra cấm import
 
-**564 test đã đạt** theo kết quả chạy pytest thực tế: kiểm thử hồi quy, định dạng giao diện, ngày, attrs, tên nhóm, biểu đồ và luồng giao diện không cần server. Có test cho mọi tổ hợp RFM ba mức, từng nhánh ưu tiên đặt tên, tên trùng/sửa tay, trung vị bằng 0; WSS/BSS/TSS; Gini/entropy, information gain và cache riêng theo tiêu chí. Không dùng thư viện học máy làm đáp án đối chiếu; ví dụ nhỏ được tính tay.
+**564 test đã đạt ở mốc kiểm thử trước**: kiểm thử hồi quy, định dạng giao diện, ngày, attrs, tên nhóm, biểu đồ và luồng giao diện không cần server. Có test cho mọi tổ hợp RFM ba mức, từng nhánh ưu tiên đặt tên, tên trùng/sửa tay, trung vị bằng 0; WSS/BSS/TSS; Gini/entropy, information gain và cache riêng theo tiêu chí. Các test bổ sung cho chuyển đổi dữ liệu và lấy mẫu nằm ở `tests/test_prepare_online_retail.py` và `tests/test_make_real_sample.py`; kết quả tổng hiện tại xem khi chạy lệnh bên dưới. Không dùng thư viện học máy làm đáp án đối chiếu; ví dụ nhỏ được tính tay.
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests -q -p no:cacheprovider
@@ -244,13 +250,33 @@ print("Không có import bị cấm.")
 
 ### D. Tái lập báo cáo
 
-Cần file dữ liệu thật tại đường dẫn ở mục 2.1:
+**Tái lập với dữ liệu đầy đủ:** tải [bản Kaggle của tunguz](https://www.kaggle.com/datasets/tunguz/online-retail), tự giải nén file CSV vào project, ví dụ `data/raw/online_retail.csv`. UCI có thể không truy cập được ở một số mạng nên có thể dùng bản Kaggle. Script nhận **file đã giải nén**, không đọc file ZIP; giữ nguyên nguồn và trích dẫn ở mục 2.1.
+
+Chuyển CSV latin-1/UTF-8 hoặc XLSX thành `data/online_retail.csv` UTF-8, với ngày ISO và mã khách không có đuôi `.0`:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\prepare_online_retail.py data\raw\online_retail.csv --output data\online_retail.csv
+# Nếu tải bản XLSX từ UCI, thay đường dẫn đầu vào:
+.\.venv\Scripts\python.exe scripts\prepare_online_retail.py "data\raw\Online Retail.xlsx" --output data\online_retail.csv
+```
+
+Chỉ chạy một lệnh chuyển đổi tương ứng với file đã tải. Kiểm tra báo cáo: **541,909 dòng**, **135,080 dòng thiếu CustomerID**, từ **2010-12-01 08:26:00** đến **2011-12-09 12:50:00**. Bản khác các mốc này sẽ có cảnh báo nhưng không bị từ chối; ngày không đọc được sẽ báo số dòng và dừng trước khi ghi đầu ra.
+
+Sau đó tải file CSV đã chuẩn hóa vào web theo mục 7.B, hoặc chạy báo cáo đầy đủ:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\compare_cleaning.py
 ```
 
 Báo cáo ghi ra `data/compare_cleaning_report.txt` và in lên màn hình. Các số chính và cấu hình đối chiếu xem mục 6.
+
+Có thể tái lập mẫu dữ liệu thật bằng cùng tỉ lệ và seed:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\make_real_sample.py --input data\online_retail.csv --output data\online_retail_sample.csv --ratio 0.10 --seed 42
+```
+
+Số khách và số dòng thiếu khách được làm tròn gần nhất, phần `.5` làm tròn lên; chọn không hoàn lại, giữ thứ tự dòng nguồn. Script in số dòng, số khách, khoảng ngày, kích thước và cảnh báo nếu vượt **8 MB**. File mẫu không thay thế bộ đầy đủ khi tái lập các bảng kết quả.
 
 ## 8. Hạn chế
 

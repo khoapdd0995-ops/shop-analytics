@@ -936,17 +936,24 @@ def main():
 
     st.sidebar.header("Nguồn dữ liệu")
     uploaded = st.sidebar.file_uploader("Tải file CSV hoặc Excel (.xlsx)", type=["csv", "xlsx"])
-    use_sample = st.sidebar.checkbox("Dùng file mẫu data/sample_orders.csv")
+    use_sample = st.sidebar.checkbox("Dùng dữ liệu mẫu")
     if use_sample:
-        st.sidebar.caption("Đang dùng file mẫu. Bỏ chọn để dùng file tải lên.")
-        path = Path(__file__).resolve().parent / "data" / "sample_orders.csv"
+        data_directory = Path(__file__).resolve().parent / "data"
+        samples = {"sample_orders.csv": "Mẫu nhỏ (40 khách) — sample_orders.csv"}
+        if (data_directory / "online_retail_sample.csv").is_file():
+            samples["online_retail_sample.csv"] = "Mẫu dữ liệu thật rút gọn — online_retail_sample.csv"
+        sample_name = st.sidebar.selectbox(
+            "Chọn file mẫu", list(samples), format_func=samples.get, key="sample_file",
+        )
+        st.sidebar.caption("Đang dùng file mẫu đã chọn. Bỏ chọn Dùng dữ liệu mẫu để dùng file tải lên.")
+        path = data_directory / sample_name
         try:
             content = path.read_bytes()
         except OSError:
             clear_clean_data()
-            st.error("Không đọc được file mẫu. Hãy kiểm tra data/sample_orders.csv có tồn tại và được phép đọc.")
+            st.error("Không đọc được file mẫu đã chọn. Hãy kiểm tra file có tồn tại và được phép đọc.")
             return
-        source_name, file_type = "sample_orders.csv", "csv"
+        source_name, file_type = sample_name, "csv"
     elif uploaded is not None:
         content = uploaded.getvalue()
         source_name = uploaded.name
