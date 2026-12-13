@@ -1,12 +1,16 @@
 """Giao diện chuẩn bị dữ liệu và phân khúc khách hàng theo RFM."""
 
 from hashlib import sha256
+from copy import deepcopy
+from datetime import date, datetime
 from io import BytesIO
+from math import isfinite
 from pathlib import Path
 import unicodedata
 
 import streamlit as st
 import pandas as pd
+from pandas.io.formats.style import Styler
 import plotly.express as px
 import plotly.graph_objects as go
 
@@ -28,6 +32,134 @@ from src.churn import (
     cross_validate_models, compare_with_baseline, ranking_stability,
 )
 from src.ml import stratified_kfold_indices
+
+
+# Hai mã không có chữ số này là sản phẩm thật, mặc định giữ lại để phân tích.
+SERVICE_CODE_DEFAULT_EXCEPTIONS = frozenset({"DCGSSBOY", "DCGSSGIRL"})
+
+
+def default_service_exclusions(values):
+    """Gợi ý loại dịch vụ nhưng giữ hai sản phẩm thật; người dùng vẫn sửa được."""
+    return [code for code in detect_service_codes(values) if code not in SERVICE_CODE_DEFAULT_EXCEPTIONS]
+
+
+def display_copy(frame, date_columns=()):
+    """Chỉ đổi bản sao hiển thị: bỏ attrs và giờ 0, giữ nguyên bảng dùng tính toán."""
+    result = frame.copy()
+    result.attrs = {}
+    for column in result.columns:
+        values = result[column]
+        present = values.dropna()
+        is_date = pd.api.types.is_datetime64_any_dtype(values) or (
+            len(present) > 0 and present.map(lambda value: isinstance(value, (date, datetime))).all()
+        )
+        if not is_date and len(present):
+            is_date = present.astype(str).str.match(r"^\d{4}-\d{2}-\d{2}(?:$|[ T])").any()
+        if column not in date_columns and not is_date:
+            continue
+        parsed = pd.to_datetime(values, errors="coerce", format="mixed")
+        result[column] = [
+            ("—" if pd.isna(original) else str(original)) if pd.isna(value)
+            else value.strftime("%Y-%m-%d %H:%M" if value != value.normalize() else "%Y-%m-%d")
+            for original, value in zip(values, parsed)
+        ]
+    return result
+
+
+def format_integer(value):
+    """Thêm dấu hàng nghìn cho số đếm, giữ giá trị lỗi ở bảng gốc để kiểm tra."""
+    if pd.isna(value):
+        return "—"
+    try:
+        number = float(value)
+    except (ValueError, TypeError):
+        return str(value)
+    if not isfinite(number):
+        return str(value)
+    return f"{number:,.0f}" if number.is_integer() else f"{number:,}"
+
+
+def format_money(value):
+    """Tiền luôn có hai số thập phân trên giao diện, không làm tròn dữ liệu gốc."""
+    if pd.isna(value):
+        return "—"
+    try:
+        return f"{float(value):,.2f}"
+    except (ValueError, TypeError):
+        return str(value)
+
+
+def prepare_display(data, *, date_columns=(), integer_columns=(), identifier_columns=(), monetary_columns=()):
+    """Giữ kiểu định dạng riêng của bảng, chỉ thống nhất ngày, số đếm và tiền trên bản sao."""
+    if isinstance(data, Styler):
+        styled = deepcopy(data)
+        styled.data = display_copy(data.data, date_columns)
+    else:
+        styled = display_copy(data, date_columns).style
+    frame = styled.data
+    money_names = {"Monetary", "M_mean", "M trung bình", "M (tiền)", "Thành tiền", "Tổng tiền gốc"}
+    formats = {}
+    for column in frame.columns:
+        if column in identifier_columns:
+            continue
+        if column in money_names or column in monetary_columns:
+            formats[column] = format_money
+        elif (column in integer_columns or pd.api.types.is_integer_dtype(frame[column])
+              or str(column).startswith("Số ")
+              or column in {"n", "missing", "iqr_total", "smallest_cluster", "min_cluster_size", "max_cluster_size", "n_customers"}):
+            formats[column] = format_integer
+    if formats:
+        styled.format(formats, subset=list(formats), na_rep="—")
+    return styled
+
+
+def display_table(data, **kwargs):
+    """Mọi bảng qua bản sao không attrs; ánh xạ cột vẫn do người dùng chọn."""
+    mapping = st.session_state.get("column_mapping", {})
+    options = st.session_state.get("cleaning_options", {})
+    styled = prepare_display(
+        data, date_columns=(mapping.get("date_col"),),
+        integer_columns=(mapping.get("quantity_col"),),
+        identifier_columns=tuple(mapping.get(role) for role in ("order_col", "customer_col", "product_col")),
+        monetary_columns=(mapping.get("price_col"), options.get("total_col")),
+    )
+    return st.dataframe(styled, width="stretch", **kwargs)
+
+
+def suggest_cluster_name(row):
+    """Đặt tên theo mức R/F/M so trung vị, tuyệt đối không dựa vào mã cụm."""
+    levels = tuple(row.get(f"{name}_level") for name in ("R", "F", "M"))
+    names = {
+        ("thấp", "cao", "cao"): "Khách vàng",
+        ("thấp", "cao", "thấp"): "Khách thân thiết",
+        ("thấp", "thấp", "cao"): "Khách gần đây chi tiêu cao",
+        ("thấp", "thấp", "thấp"): "Khách mua gần đây",
+        ("cao", "cao", "cao"): "Khách giá trị cao lâu chưa quay lại",
+        ("cao", "cao", "thấp"): "Khách thường mua lâu chưa quay lại",
+        ("cao", "thấp", "cao"): "Khách ít mua chi tiêu cao lâu chưa quay lại",
+        ("cao", "thấp", "thấp"): "Khách ít mua lâu chưa quay lại",
+    }
+    if levels not in names:
+        raise ValueError("Mức R, F, M để gợi ý tên phải là 'cao' hoặc 'thấp'.")
+    return names[levels]
+
+
+def fold_accuracy_figure(by_fold):
+    """Phân biệt mô hình bằng cả nét và điểm, kể cả khi accuracy trùng nhau."""
+    chart = go.Figure()
+    styles = [("dashdot", "circle-open", 12), ("solid", "circle", 11),
+              ("dash", "diamond-open", 8), ("dot", "x", 7)]
+    for index, (name, label) in enumerate(CHURN_MODEL_LABELS.items()):
+        records = by_fold.loc[by_fold.model == name].sort_values("fold")
+        dash, symbol, size = styles[index]
+        chart.add_trace(go.Scatter(
+            x=records.fold, y=records.accuracy, name=label, mode="lines+markers",
+            line=dict(color="gray" if name == "baseline" else CLUSTER_COLORS[index - 1], dash=dash),
+            marker=dict(symbol=symbol, size=size),
+        ))
+    chart.update_layout(title="Accuracy theo từng fold", xaxis_title="Fold kiểm tra", yaxis_title="Accuracy (tỉ lệ đoán đúng)")
+    chart.update_xaxes(tickmode="linear", tick0=1, dtick=1)
+    return chart
 
 
 ROLES = {
@@ -147,10 +279,10 @@ def render_overview():
     total_col = st.session_state["cleaning_options"]["total_col"]
     st.subheader("Chất lượng dữ liệu gốc")
     quality, duplicates = data_quality_report(st.session_state["raw_data"])
-    st.dataframe(quality.rename(columns={
+    display_table(quality.rename(columns={
         "column": "Cột", "missing": "Số giá trị thiếu", "missing_ratio": "Tỉ lệ thiếu",
     }).style.format({"Tỉ lệ thiếu": "{:.2%}"}), hide_index=True)
-    st.metric("Số dòng trùng hoàn toàn trong dữ liệu gốc", duplicates)
+    st.metric("Số dòng trùng hoàn toàn trong dữ liệu gốc", format_integer(duplicates))
     st.subheader("Thống kê mô tả")
     quantities = {
         "Số lượng": clean[mapping["quantity_col"]],
@@ -165,7 +297,7 @@ def render_overview():
         ])
         if description["mean"] > 2 * description["median"]:
             st.info(f"{label}: trung bình bị kéo lên bởi giá trị lớn, nên đọc thêm trung vị để hiểu mức điển hình.")
-    st.dataframe(pd.DataFrame(descriptions).T.rename_axis("Đại lượng"))
+    display_table(pd.DataFrame(descriptions).T.rename_axis("Đại lượng"))
     st.caption("n: số hợp lệ; missing: số thiếu; trimmed_mean: trung bình bỏ một giá trị mỗi đầu; std: độ lệch chuẩn mẫu; p25/p75: phân vị; iqr_total/ratio: số và tỉ lệ ngoại lệ.")
     st.caption("Ví dụ chi tiêu 60, 70, 10000: trung bình bị kéo lên bởi 10000, còn trung vị vẫn là 70.")
     try:
@@ -185,12 +317,12 @@ def render_overview():
     log = st.checkbox("Thang log", value=False)
     values, removed = histogram_values(quantities[measure], log=log)
     if log:
-        st.caption(f"Đang biểu diễn log10; đã loại {removed} giá trị nhỏ hơn hoặc bằng 0.")
+        st.caption(f"Đang biểu diễn log10; đã loại {removed:,} giá trị nhỏ hơn hoặc bằng 0.")
     if len(values):
         st.plotly_chart(px.histogram(
             x=values, labels={"x": f"log10({measure})" if log else measure,
                               "y": "Số lần"}, title=f"Phân bố {measure}",
-        ), use_container_width=True)
+        ), width="stretch")
     else:
         st.info("Không có giá trị phù hợp để vẽ histogram.")
     st.subheader("Sản phẩm bán chạy")
@@ -198,7 +330,7 @@ def render_overview():
         "Cột sản phẩm trong tổng quan", list(clean.columns),
         index=list(clean.columns).index(mapping["product_col"]),
     )
-    st.dataframe(frequency_table(clean[product_col], top=10).rename(columns={
+    display_table(frequency_table(clean[product_col], top=10).rename(columns={
         "value": "Sản phẩm", "count": "Số lần", "percentage": "Phần trăm",
     }).style.format({"Phần trăm": "{:.2f}"}), hide_index=True)
     st.write(f"Sản phẩm xuất hiện nhiều nhất (mode): {mode_of(clean[product_col])}")
@@ -240,11 +372,11 @@ def render_segmentation():
 
     st.subheader("20 khách đầu trong bảng RFM")
     st.caption("R: số ngày từ lần mua cuối; F: số đơn khác nhau; M: tổng thành tiền. Bảng này giữ thang dữ liệu gốc.")
-    st.dataframe(rfm.head(20))
+    display_table(rfm.head(20))
     n_customers = len(rfm)
     if n_customers < 3:
         clear_segmentation()
-        st.warning(f"Chỉ có {n_customers} khách. Cần ít nhất 3 khách để đánh giá và phân khúc; hãy bổ sung dữ liệu rồi làm sạch lại.")
+        st.warning(f"Chỉ có {n_customers:,} khách. Cần ít nhất 3 khách để đánh giá và phân khúc; hãy bổ sung dữ liệu rồi làm sạch lại.")
         return
     st.subheader("So sánh bốn tổ hợp chuẩn hóa")
     k_max = min(6, n_customers - 1)
@@ -260,7 +392,7 @@ def render_segmentation():
             "smallest_cluster": "Cụm nhỏ nhất", "max_cluster_size": "Cụm lớn nhất",
             "n_customers": "Số khách",
         })
-        st.dataframe(comparison_display.style.format({"Silhouette": "{:.4f}", "Inertia": "{:.4f}"}), hide_index=True)
+        display_table(comparison_display.style.format({"Silhouette": "{:.4f}", "Inertia": "{:.4f}"}), hide_index=True)
         st.caption("Cụm nhỏ nhất bằng 0 nghĩa là có cụm rỗng. Log1p = ln(1+x), giữ giá trị 0 và mọi khách; không cắt ngoại lệ. Không so trực tiếp inertia giữa các thang đo khác nhau.")
     except ValueError as error:
         st.warning(str(error))
@@ -268,19 +400,20 @@ def render_segmentation():
     method = st.selectbox(
         "Phương pháp chuẩn hóa", ["minmax", "zscore"],
         format_func=normalization_names.get, key="rfm_normalization_choice",
-        index=None, placeholder="Xem bảng rồi chọn phương pháp",
+        index=0,
         on_change=clear_segmentation,
     )
     transform_names = {"none": "Không", "log1p": "log1p"}
     transform = st.selectbox(
         "Biến đổi trước khi chuẩn hóa", ["none", "log1p"],
+        index=1,
         format_func=transform_names.get, on_change=clear_segmentation,
     )
     log_transform = transform == "log1p"
     st.caption("Min-max đưa mỗi cột về khoảng 0 đến 1 và nhạy với ngoại lệ; Z-score đưa mỗi cột về trung bình 0.")
     if method is None:
         clear_segmentation()
-        st.info("Chưa chọn mặc định. Hãy xem bốn tổ hợp ở trên rồi chọn cách phân cụm.")
+        st.info("Hãy chọn phương pháp chuẩn hóa để phân cụm; mặc định là Min-max.")
         return
     try:
         normalized, scaler_params = normalize_rfm(rfm, method=method, transform=transform)
@@ -292,11 +425,11 @@ def render_segmentation():
     st.subheader("So sánh số cụm")
     k_max = min(6, n_customers - 1)
     if k_max < 6:
-        st.info(f"Có {n_customers} khách nên chỉ thử k từ 2 đến {k_max}; silhouette cần số cụm nhỏ hơn số khách.")
+        st.info(f"Có {n_customers:,} khách nên chỉ thử k từ 2 đến {k_max}; silhouette cần số cụm nhỏ hơn số khách.")
     try:
         with st.spinner("Đang so sánh silhouette và inertia..."):
             comparison, suggested = cached_choose_k(normalized, k_max, seed=42, method=method, log_transform=log_transform)
-        st.dataframe(comparison.rename(columns={
+        display_table(comparison.rename(columns={
             "k": "Số cụm", "silhouette": "Silhouette", "inertia": "Quán tính",
             "smallest_cluster": "Cụm nhỏ nhất",
         }), hide_index=True)
@@ -317,7 +450,7 @@ def render_segmentation():
             yaxis2={"title": "Inertia", "overlaying": "y", "side": "right", "showgrid": False},
             legend={"orientation": "h", "y": 1.15},
         )
-        st.plotly_chart(figure, use_container_width=True)
+        st.plotly_chart(figure, width="stretch")
         st.info(f"Silhouette cao nhất ở k = {suggested}")
         st.caption("Silhouette càng cao, các nhóm càng rõ. Inertia càng thấp, nhóm càng gọn; hai đường dùng hai trục tung khác nhau. Khi quá 3.000 khách, silhouette được ước lượng trên mẫu có seed cố định.")
     except ValueError as error:
@@ -325,13 +458,13 @@ def render_segmentation():
     except Exception:
         st.warning("Chưa so sánh được số cụm. Bạn vẫn có thể chọn k và thử phân cụm bên dưới.")
 
-    k = st.number_input("Số cụm k", min_value=2, max_value=8, value=3, step=1)
+    k = st.number_input("Số cụm k", min_value=2, max_value=8, value=4, step=1)
     signature = (st.session_state["cleaning_signature"], cutoff.isoformat(), k, method, log_transform)
     if st.session_state.get("segmentation_signature") != signature:
         clear_segmentation()
     enough_customers = n_customers >= k
     if not enough_customers:
-        st.warning(f"Có {n_customers} khách, ít hơn k = {k}. Hãy giảm số cụm hoặc bổ sung khách hàng.")
+        st.warning(f"Có {n_customers:,} khách, ít hơn k = {k}. Hãy giảm số cụm hoặc bổ sung khách hàng.")
     if st.button("Phân cụm", disabled=not enough_customers, type="primary"):
         clear_segmentation()
         try:
@@ -359,14 +492,15 @@ def render_segmentation():
         st.info("Chọn số cụm và bấm Phân cụm để xem kết quả.")
         return
     st.subheader("Đặt tên nhóm")
-    st.caption("Bạn tự đặt tên dựa trên đặc điểm RFM. Mã cụm vẫn được giữ để phân biệt khi tên trùng nhau.")
+    st.caption("Tên gợi ý dựa trên mức R/F/M so với trung vị toàn bộ khách, không dựa vào mã cụm. Bạn có thể sửa tên; đây là mô tả tham khảo, không phải kết luận kinh doanh.")
     names = {}
     for cluster in result["summary"].index:
+        suggested_name = suggest_cluster_name(result["summary"].loc[cluster])
         label = st.text_input(
-            f"Tên nhóm cho cụm {cluster}", value=f"Nhóm {cluster}",
+            f"Tên nhóm cho cụm {cluster}", value=suggested_name,
             key=f"cluster_name_{cluster}",
         ).strip()
-        names[cluster] = label or f"Nhóm {cluster}"
+        names[cluster] = label or suggested_name
     result["names"] = names
     summary = result["summary"].copy()
     smallest = int(summary["customer_count"].min())
@@ -389,11 +523,11 @@ def render_segmentation():
         "R_level": "Mức R", "F_level": "Mức F", "M_level": "Mức M",
         "group_name": "Tên nhóm",
     }
-    st.dataframe(
+    display_table(
         summary.drop(columns="display_group").rename_axis("Cụm").reset_index()
         .rename(columns=summary_labels).style.format({
             "R trung bình": "{:.1f}", "F trung bình": "{:.1f}",
-            "M trung bình": "{:,.0f}", "Tỉ lệ (%)": "{:.1f}",
+            "M trung bình": "{:,.2f}", "Tỉ lệ (%)": "{:.1f}",
         }),
         hide_index=True,
     )
@@ -404,7 +538,7 @@ def render_segmentation():
         category_orders={"display_group": cluster_order},
         labels={"display_group": "Nhóm", "customer_count": "Số khách"},
         title="Số khách mỗi cụm",
-    ), use_container_width=True)
+    ), width="stretch")
 
     customers = result["customers"].copy()
     customers["group_name"] = customers["cluster"].map(names)
@@ -418,12 +552,12 @@ def render_segmentation():
         scatter_data, x="Monetary", y="Recency", color="display_group",
         color_discrete_map=cluster_color_map,
         category_orders={"display_group": cluster_order},
-        hover_data=["Mã khách", "Frequency", "Tên nhóm"],
+        hover_data={"Mã khách": True, "Frequency": ":,", "Tên nhóm": True, "Monetary": ":,.2f"},
         labels={"Monetary": "M - Tổng chi tiêu", "Recency": "R - Số ngày chưa mua", "display_group": "Nhóm"},
         title="Recency theo Monetary (thang dữ liệu gốc)",
-    ), use_container_width=True)
+    ), width="stretch")
     st.subheader("Khách hàng và nhãn cụm")
-    st.dataframe(customer_table.style.format({"Monetary": "{:,.0f}"}), hide_index=True)
+    display_table(customer_table.style.format({"Monetary": "{:,.2f}"}), hide_index=True)
     st.download_button(
         "Tải bảng khách hàng CSV", data=customer_table.to_csv(index=False).encode("utf-8-sig"),
         file_name="customer_segments.csv", mime="text/csv",
@@ -492,8 +626,8 @@ def render_association():
         st.info("Chọn cột sản phẩm, điều chỉnh các ngưỡng rồi bấm Tìm luật.")
         return
     orders_metric, products_metric = st.columns(2)
-    orders_metric.metric("Số đơn", result["n_orders"])
-    products_metric.metric("Số sản phẩm khác nhau", len(result["products"]))
+    orders_metric.metric("Số đơn", format_integer(result["n_orders"]))
+    products_metric.metric("Số sản phẩm khác nhau", format_integer(len(result["products"])))
     if len(result["products"]) > max_items:
         st.info(f"Có hơn {max_items} sản phẩm. Apriori loại sản phẩm hiếm theo support, rồi chỉ giữ tối đa {max_items} sản phẩm bán chạy nhất theo số đơn để tìm combo.")
     st.caption("Support: tỉ lệ đơn có cả hai vế. Confidence: tỉ lệ mua thêm vế phải khi đã có đủ vế trái. Lift > 1 thể hiện liên hệ mua chung cao hơn mức thông thường, không chứng minh quan hệ nhân quả.")
@@ -512,7 +646,7 @@ def render_association():
         "rule_count": "Số đơn chứa cả hai vế", "antecedent_count": "Số đơn chứa vế trái",
     })
     st.subheader("Các luật mua chung")
-    st.dataframe(display.style.format({
+    display_table(display.style.format({
         "support": "{:.3f}", "confidence": "{:.3f}", "lift": "{:.2f}",
     }), hide_index=True)
     st.download_button(
@@ -527,12 +661,14 @@ def render_association():
         hover_data=["support", "confidence"],
     )
     bars.update_yaxes(categoryorder="array", categoryarray=top["Luật"].tolist(), autorange="reversed")
-    st.plotly_chart(bars, use_container_width=True)
-    st.plotly_chart(px.scatter(
+    st.plotly_chart(bars, width="stretch")
+    rule_scatter = px.scatter(
         display, x="confidence", y="support", color="lift",
         hover_data=["Vế trái", "Vế phải"], title="Support theo confidence, màu thể hiện lift",
         labels={"confidence": "Confidence", "support": "Support", "lift": "Lift"},
-    ), use_container_width=True)
+    )
+    rule_scatter.update_xaxes(range=[0, 1.05])
+    st.plotly_chart(rule_scatter, width="stretch")
 
     st.subheader("Khách mua sản phẩm này thường mua kèm")
     product = st.selectbox(
@@ -548,7 +684,7 @@ def render_association():
     recommendation_table = recommendation_table.rename(columns={
         "antecedents": "Đã mua đủ", "consequents": "Sản phẩm gợi ý",
     })
-    st.dataframe(recommendation_table.style.format({
+    display_table(recommendation_table.style.format({
         "confidence": "{:.3f}", "lift": "{:.2f}",
     }), hide_index=True)
     first = suggestions.iloc[0]
@@ -654,11 +790,11 @@ def render_churn():
         for panel, label, value in zip(st.columns(4),
                 ["Số khách", "Số khách rời bỏ", "Số khách ở lại", "Tỉ lệ rời bỏ"],
                 [count, departed, count - departed, f"{departed / count:.1%}"]):
-            panel.metric(label, value)
+            panel.metric(label, value if isinstance(value, str) else format_integer(value))
         if count < 100:
-            st.warning(f"Dữ liệu chỉ có {count} khách, kết quả dao động mạnh")
+            st.warning(f"Dữ liệu chỉ có {count:,} khách, kết quả dao động mạnh")
         if count > 3000:
-            st.warning("Có trên 3000 khách, kiểm tra chéo và kiểm tra nhiều seed có thể chạy chậm.")
+            st.warning("Có trên 3,000 khách, kiểm tra chéo và kiểm tra nhiều seed có thể chạy chậm.")
         folds = stratified_kfold_indices(y, n_splits=n_splits, seed=seed)
         if min(len(test) for _, test in folds) < 20:
             st.warning("Có fold kiểm tra dưới 20 khách; độ đo có thể dao động mạnh.")
@@ -695,7 +831,12 @@ def render_churn():
         return
     by_fold, summary = cache[signature]
     display = churn_comparison_table(by_fold, summary)
-    st.dataframe(display, hide_index=True)
+    display_table(display, hide_index=True)
+    baseline_record = summary.set_index("model").loc["baseline"]
+    if baseline_record.TP == 0 and baseline_record.FP == 0:
+        st.caption("Baseline luôn đoán 'ở lại' nên không có dự đoán 'rời bỏ' nào; Precision, Recall, F1 của lớp rời bỏ lấy bằng 0 theo quy ước.")
+    else:
+        st.caption("Baseline đoán lớp số đông của từng tập train; khi lớp số đông là 'rời bỏ', Precision, Recall và F1 có thể khác 0.")
     if not display["Kết luận"].eq("Hơn baseline").any():
         st.warning("Chưa có mô hình nào hơn baseline một cách đáng tin; không nên dùng kết quả này để ra quyết định.")
     st.download_button("Tải bảng so sánh CSV", display.to_csv(index=False).encode("utf-8-sig"),
@@ -704,18 +845,11 @@ def render_churn():
                             format_func=CHURN_MODEL_LABELS.get, key="churn_matrix_model")
     record = summary.set_index("model").loc[selected]
     matrix = pd.DataFrame([[record.TN, record.FP], [record.FN, record.TP]],
-                          index=["Ở lại", "Rời bỏ"], columns=["Ở lại", "Rời bỏ"])
-    st.dataframe(matrix.rename_axis(index="Thực tế", columns="Dự đoán"))
+                          index=["Ở lại", "Rời bỏ"], columns=["Ở lại", "Rời bỏ"], dtype=int)
+    display_table(matrix.rename_axis(index="Thực tế", columns="Dự đoán"))
     st.caption("Ma trận cộng dồn qua các fold, hàng là thực tế, cột là dự đoán; Rời bỏ là lớp dương. Accuracy cộng dồn có thể lệch nhẹ accuracy trung bình theo fold vì các fold có kích thước khác nhau.")
-    chart = go.Figure()
-    for index, (name, label) in enumerate(CHURN_MODEL_LABELS.items()):
-        records = by_fold.loc[by_fold.model == name].sort_values("fold")
-        chart.add_trace(go.Scatter(x=records.fold, y=records.accuracy, name=label, mode="lines+markers",
-                                  line=dict(color="gray" if name == "baseline" else CLUSTER_COLORS[index - 1],
-                                            dash="dash" if name == "baseline" else "solid")))
-    chart.update_layout(title="Accuracy theo từng fold", xaxis_title="Fold kiểm tra", yaxis_title="Accuracy (tỉ lệ đoán đúng)")
-    chart.update_xaxes(tickmode="linear", tick0=1, dtick=1)
-    st.plotly_chart(chart, use_container_width=True)
+    chart = fold_accuracy_figure(by_fold)
+    st.plotly_chart(chart, width="stretch")
     with st.expander("Kiểm tra độ ổn định theo seed"):
         with st.form("churn_stability_form"):
             n_seeds = st.number_input("Số seed liên tiếp cần kiểm tra", 3, 5, 3, key="churn_n_seeds")
@@ -743,8 +877,8 @@ def render_churn():
             table, best, consistent, spread = stability_cache[stability_key]
             shown = table.rename(columns=CHURN_MODEL_LABELS).rename_axis("Seed")
             shown["Mô hình tốt nhất"] = best.map(CHURN_MODEL_LABELS)
-            st.dataframe(shown)
-            st.dataframe(spread.rename_axis("Mô hình").reset_index().assign(
+            display_table(shown)
+            display_table(spread.rename_axis("Mô hình").reset_index().assign(
                 model=lambda frame: frame["Mô hình"].map(CHURN_MODEL_LABELS)
             )[["model", "spread"]].rename(columns={"model": "Mô hình", "spread": "Khoảng dao động (spread)"}), hide_index=True)
             if not consistent:
@@ -797,7 +931,7 @@ def main():
 
     st.caption(f"Nguồn: {source_name}")
     st.subheader("20 dòng đầu của dữ liệu gốc")
-    st.dataframe(data.head(20), hide_index=True)
+    display_table(data.head(20), hide_index=True)
     if data.empty:
         clear_clean_data()
         st.warning("File không có dòng dữ liệu. Hãy chọn file có đơn hàng.")
@@ -823,7 +957,7 @@ def main():
     net_cancellations = st.checkbox("Trừ các đơn hủy khỏi đơn mua trước đó", value=True)
     st.caption("Đối trừ từ lần mua gần nhất đi ngược lại, cùng khách và sản phẩm, không ghép theo đơn giá; giữ giá dòng mua. Đối trừ trước bỏ trùng. Dòng hủy không ghép được vẫn bị loại.")
     product_col = mapping.get("product_col")
-    detected_codes = detect_service_codes(data[product_col]) if product_col in data.columns else []
+    detected_codes = default_service_exclusions(data[product_col]) if product_col in data.columns else []
     service_options = sorted(set(detected_codes) | (
         set(data[product_col].dropna().astype(str).str.strip()) if product_col in data.columns else set()
     ))
@@ -835,14 +969,14 @@ def main():
         "Loại mã dịch vụ hoặc điều chỉnh", service_options, default=detected_codes,
         key="excluded_products_widget",
     ))
-    st.caption("Mặc định gợi ý mã không có chữ số như POST, M, D; 85123A không phải mã dịch vụ theo quy tắc này. Có thể thêm hoặc bỏ mã. Dòng bị loại không đi vào tổng quan, RFM, luật hay dữ liệu rời bỏ.")
+    st.caption("Mặc định gợi ý mã không có chữ số như POST, M, D, nhưng giữ DCGSSBOY và DCGSSGIRL vì là sản phẩm thật; 85123A và C2 không tự bị loại. Có thể thêm hoặc bỏ mã. Dòng bị loại không đi vào tổng quan, RFM, luật hay dữ liệu rời bỏ.")
     if all(mapping.get(role) in data.columns for role in ("product_col", "quantity_col", "price_col")):
         service_table = service_code_summary(
             data, product_col=product_col, quantity_col=mapping["quantity_col"],
             price_col=mapping["price_col"], codes=excluded_codes,
         )
         if not service_table.empty:
-            st.dataframe(service_table.rename(columns={
+            display_table(service_table.rename(columns={
                 "product_code": "Mã được liệt kê", "row_count": "Số dòng gốc", "total_amount": "Tổng tiền gốc",
             }).style.format({"Tổng tiền gốc": "{:,.2f}"}), hide_index=True)
     signature = (source_signature, tuple(mapping.items()), cancel_prefix, total_col, drop_duplicates, excluded_codes, net_cancellations)
@@ -899,28 +1033,28 @@ def main():
         stats = st.session_state["cleaning_stats"]
         st.subheader("Kết quả làm sạch")
         before, after = st.columns(2)
-        before.metric("Số dòng trước", st.session_state["rows_before"])
-        after.metric("Số dòng sau", len(clean))
+        before.metric("Số dòng trước", format_integer(st.session_state["rows_before"]))
+        after.metric("Số dòng sau", format_integer(len(clean)))
         st.write("Số dòng đã bỏ theo từng lý do")
         st.caption("Mỗi dòng chỉ được đếm ở lý do đầu tiên gặp, theo thứ tự trong bảng.")
-        st.dataframe(stats.rename(columns={"ly_do": "Lý do", "so_dong_bo": "Số dòng đã bỏ"}), hide_index=True)
+        display_table(stats.rename(columns={"ly_do": "Lý do", "so_dong_bo": "Số dòng đã bỏ"}), hide_index=True)
         net_info = stats.attrs.get("net_cancellations", {})
         if net_info.get("enabled"):
             st.caption(
-                f"Có {net_info['matched_cancellation_rows']} dòng hủy khớp được mua; "
-                f"{net_info['partially_reduced_purchase_rows']} dòng mua chỉ giảm một phần; "
+                f"Có {net_info['matched_cancellation_rows']:,} dòng hủy khớp được mua; "
+                f"{net_info['partially_reduced_purchase_rows']:,} dòng mua chỉ giảm một phần; "
                 f"{net_info['unmatched_quantity']:g} đơn vị hủy không ghép được. "
                 "Dòng giảm một phần không tính là dòng bị loại."
             )
         invalid_dates = int(stats.loc[stats["ly_do"] == "Ngày không hợp lệ", "so_dong_bo"].sum())
         if invalid_dates:
-            st.warning(f"Đã bỏ {invalid_dates} dòng có ngày sai hoặc thiếu. Hãy kiểm tra cột ngày đã chọn và định dạng ngày trong file.")
+            st.warning(f"Đã bỏ {invalid_dates:,} dòng có ngày sai hoặc thiếu. Hãy kiểm tra cột ngày đã chọn và định dạng ngày trong file.")
         if clean.empty:
             st.warning("Không còn dòng hợp lệ sau làm sạch. Hãy kiểm tra dữ liệu gốc và các cột đã chọn.")
         else:
             st.success("Đã lưu dữ liệu sạch để dùng cho các bước tiếp theo.")
         st.write("20 dòng đầu của dữ liệu sạch")
-        st.dataframe(clean.head(20), hide_index=True)
+        display_table(clean.head(20), hide_index=True)
 
 
 if __name__ == "__main__":
