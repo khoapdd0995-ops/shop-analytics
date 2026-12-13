@@ -288,6 +288,34 @@ def silhouette_score(data, labels, *, max_samples=3000, seed=42):
     return float(silhouette_samples(values, labels).mean())
 
 
+def cluster_dispersion(data, labels):
+    """Đo độ phân tán trên đúng thang dữ liệu đang phân cụm, không dùng RFM gốc.
+
+    WSS là tổng bình phương khoảng cách trong cụm, BSS đo độ xa của tâm cụm
+    so với tâm chung, TSS đo tổng độ phân tán; WSS+BSS=TSS. Tâm được tính bằng
+    trung bình các điểm mang cùng nhãn. Khi mọi điểm trùng nhau (TSS=0),
+    quy ước BSS/TSS=0 vì không có độ phân tán để giải thích.
+    """
+    from .ml import _label_vector
+
+    values = _kmeans_array(data, "Dữ liệu phân cụm")
+    groups = _label_vector(labels, "Nhãn cụm")
+    if len(groups) != len(values):
+        raise ValueError("Nhãn cụm và dữ liệu phải có cùng số điểm.")
+    _, inverse, counts = np.unique(groups, return_inverse=True, return_counts=True)
+    centroids = np.zeros((len(counts), values.shape[1]), dtype=float)
+    with np.errstate(over="ignore", invalid="ignore"):
+        np.add.at(centroids, inverse, values)
+        centroids /= counts[:, None]
+        center = values.mean(axis=0)
+        wss = float(np.sum((values - centroids[inverse]) ** 2))
+        bss = float(np.sum(counts[:, None] * (centroids - center) ** 2))
+        tss = float(np.sum((values - center) ** 2))
+    if not np.isfinite([wss, bss, tss]).all():
+        raise ValueError("Dữ liệu quá lớn để tính WSS/BSS; hãy chuẩn hóa trước.")
+    return {"WSS": wss, "BSS": bss, "TSS": tss, "BSS/TSS": bss / tss if tss > 0 else 0.0}
+
+
 def choose_k(data, k_min=2, k_max=6, *, seed=42, max_samples=3000, include_cluster_sizes=False):
     """Thử số nhóm khách trên RFM đã chuẩn hóa, chọn silhouette trung bình cao nhất.
 
@@ -311,6 +339,8 @@ def choose_k(data, k_min=2, k_max=6, *, seed=42, max_samples=3000, include_clust
                  if 2 <= n_clusters < len(values) else np.nan)
         sizes = np.bincount(labels, minlength=k)
         row = {"k": k, "silhouette": score, "inertia": inertia, "smallest_cluster": int(sizes.min())}
+        dispersion = cluster_dispersion(values, labels)
+        row.update({"WSS": inertia, "BSS": dispersion["BSS"], "BSS/TSS": dispersion["BSS/TSS"]})
         if include_cluster_sizes:
             row.update(min_cluster_size=int(sizes.min()), max_cluster_size=int(sizes.max()))
         rows.append(row)

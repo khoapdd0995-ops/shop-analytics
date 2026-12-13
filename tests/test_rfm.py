@@ -313,7 +313,7 @@ def test_choose_k_two_separated_groups():
     """Hai nhóm rất xa nhau phải được chọn là k=2 thay vì chia nhỏ thêm."""
     data = [[0], [0.1], [0.2], [0.3], [10], [10.1], [10.2], [10.3]]
     table, best = choose_k(data, seed=42)
-    assert table.columns.tolist() == ["k", "silhouette", "inertia", "smallest_cluster"]
+    assert table.columns.tolist() == ["k", "silhouette", "inertia", "smallest_cluster", "WSS", "BSS", "BSS/TSS"]
     assert table["k"].tolist() == [2, 3, 4, 5, 6]
     assert best == 2
     assert table.loc[table["k"] == best, "silhouette"].iloc[0] == table["silhouette"].max()
@@ -531,3 +531,45 @@ def test_median_zero_levels_and_names_are_meaningful():
         assert result[f"{key}_level"].tolist() == ["cao", "rất cao"]
     assert suggest_cluster_name(result.loc[0]) == "Khách giá trị khá, đang xa dần"
     assert suggest_cluster_name(result.loc[1]) == "Khách giá trị cao lâu chưa quay lại"
+
+
+def test_cluster_dispersion_six_points_hand_calculated():
+    """Hai tâm 1/11, tâm chung 6: WSS=4, BSS=150, TSS=154."""
+    from src.rfm import cluster_dispersion
+    values = np.array([[0], [1], [2], [10], [11], [12]])
+    original = values.copy()
+    result = cluster_dispersion(values, [0, 0, 0, 1, 1, 1])
+    assert result == pytest.approx({"WSS": 4, "BSS": 150, "TSS": 154, "BSS/TSS": 150/154})
+    assert result["WSS"] + result["BSS"] == pytest.approx(result["TSS"])
+    np.testing.assert_array_equal(values, original)
+
+
+def test_cluster_dispersion_single_cluster_and_zero_total():
+    """Một cụm có BSS=0; dữ liệu trùng nhau quy ước tỉ lệ bằng 0."""
+    from src.rfm import cluster_dispersion
+    assert cluster_dispersion([0, 1, 2, 10, 11, 12], [9]*6) == pytest.approx({
+        "WSS": 154, "BSS": 0, "TSS": 154, "BSS/TSS": 0})
+    assert cluster_dispersion([[3, 4]]*6, [0, 0, 0, 1, 1, 1]) == {
+        "WSS": 0, "BSS": 0, "TSS": 0, "BSS/TSS": 0}
+
+
+@pytest.mark.parametrize("values, labels", [([], []), ([0, 1], [0]), ([0, 1], [0, float("nan")])])
+def test_cluster_dispersion_invalid_inputs(values, labels):
+    """Không đưa dữ liệu rỗng hay nhãn lệch vào phép phân rã độ phân tán."""
+    from src.rfm import cluster_dispersion
+    with pytest.raises(ValueError):
+        cluster_dispersion(values, labels)
+
+
+def test_choose_k_dispersion_preserves_existing_kmeans_results():
+    """Cột thêm không thay nhãn, inertia hoặc silhouette đã tính bằng thuật toán cũ."""
+    from src.rfm import cluster_dispersion
+    values = np.array([0, 1, 2, 10, 11, 12])
+    table, _ = choose_k(values, k_min=2, k_max=3, seed=42)
+    for row in table.itertuples(index=False):
+        labels, _, inertia, _ = kmeans(values, int(row.k), seed=42)
+        dispersion = cluster_dispersion(values, labels)
+        assert row.inertia == inertia and row.WSS == inertia
+        assert row.silhouette == pytest.approx(silhouette_score(values, labels, seed=42))
+        assert row.WSS + row.BSS == pytest.approx(dispersion["TSS"])
+    assert table["BSS/TSS"].between(0, 1).all()

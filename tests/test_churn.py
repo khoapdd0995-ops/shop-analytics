@@ -7,7 +7,7 @@ import pytest
 from src.churn import (
     DecisionTree, KNNClassifier, MajorityClassifier, RandomForest, bootstrap_indices,
     build_churn_dataset, cross_validate_models, default_cutoff, default_model_factories,
-    gini_impurity, majority_vote, summarize_values, compare_with_baseline, ranking_stability,
+    gini_impurity, entropy_impurity, majority_vote, summarize_values, compare_with_baseline, ranking_stability,
 )
 from src.ml import (
     classification_metrics, confusion_matrix, fit_minmax, fit_zscore,
@@ -1040,3 +1040,75 @@ def test_cross_validate_invalid_data(X, y, message):
     """Không chia fold từ dữ liệu thiếu, rỗng hoặc không khớp nhãn."""
     with pytest.raises(ValueError, match=message):
         cross_validate_models(X, y, {"baseline": MajorityClassifier})
+
+
+@pytest.mark.parametrize("counts,gini,entropy", [
+    ((0, 6), 0.0, 0.0), ((1, 5), 0.278, 0.650), ((2, 4), 0.444, 0.918),
+])
+def test_gini_entropy_lecture_examples(counts, gini, entropy):
+    """Đối chiếu slide 40, sai số do đáp án làm tròn ba chữ số."""
+    labels = [0]*counts[0] + [1]*counts[1]
+    assert gini_impurity(labels) == pytest.approx(gini, abs=0.0005)
+    assert entropy_impurity(labels) == pytest.approx(entropy, abs=0.0005)
+
+
+def test_entropy_information_gain_and_continuous_threshold():
+    """Ngưỡng 2,5: gain = 1 - 4/6*H(1/4,3/4) = 0,459147917."""
+    X = np.arange(1, 7).reshape(-1, 1)
+    tree = DecisionTree(max_depth=1, criterion="entropy").fit(X, [0, 0, 1, 0, 1, 1])
+    root = tree.root_
+    assert root["criterion"] == "entropy" and root["threshold"] == 2.5
+    assert root["impurity"] == 1.0
+    weighted = (root["left"]["n_samples"]*root["left"]["impurity"]
+                + root["right"]["n_samples"]*root["right"]["impurity"])/6
+    assert root["impurity"] - weighted == pytest.approx(0.4591479170272448)
+    assert root["right"]["impurity"] == pytest.approx(0.8112781244591328)
+    np.testing.assert_array_equal(tree.predict(X), [0, 0, 1, 1, 1, 1])
+
+
+@pytest.mark.parametrize("criterion", ["gini", "entropy"])
+@pytest.mark.parametrize("model_class", [DecisionTree, RandomForest])
+def test_tree_and_forest_both_criteria_produce_valid_models(criterion, model_class):
+    """Hai tiêu chí cùng học được ví dụ tách lớp; xác suất và số cây hợp lệ."""
+    X = np.arange(1, 13).reshape(-1, 1)
+    y = np.array([0]*6 + [1]*6)
+    options = {"n_estimators": 7, "bootstrap": False} if model_class is RandomForest else {}
+    model = model_class(max_depth=3, criterion=criterion, **options).fit(X, y)
+    np.testing.assert_array_equal(model.predict(X), y)
+    np.testing.assert_allclose(model.predict_proba(X).sum(axis=1), 1)
+    if model_class is RandomForest:
+        assert all(tree.criterion == criterion for tree in model.estimators_)
+
+
+@pytest.mark.parametrize("model_class", [DecisionTree, RandomForest])
+def test_default_criterion_is_identical_to_explicit_gini(model_class):
+    """Không truyền criterion phải giữ nguyên cây, phiếu và độ quan trọng mặc định."""
+    X = np.array([[1, 10], [2, 20], [3, 10], [4, 20], [5, 10], [6, 20]])
+    y = np.array([0, 0, 1, 0, 1, 1])
+    options = {"n_estimators": 5} if model_class is RandomForest else {}
+    default = model_class(max_depth=3, **options).fit(X, y)
+    explicit = model_class(max_depth=3, criterion="gini", **options).fit(X, y)
+    assert default.criterion == "gini"
+    np.testing.assert_array_equal(default.predict(X), explicit.predict(X))
+    np.testing.assert_array_equal(default.predict_proba(X), explicit.predict_proba(X))
+    np.testing.assert_array_equal(default.feature_importances_, explicit.feature_importances_)
+    if model_class is DecisionTree:
+        assert default.describe_tree(["a", "b"]) == explicit.describe_tree(["a", "b"])
+    else:
+        assert default.oob_score_ == explicit.oob_score_
+
+
+@pytest.mark.parametrize("criterion", ["bad", None, 1])
+@pytest.mark.parametrize("model_class", [DecisionTree, RandomForest])
+def test_invalid_criterion_reports_valid_choices(model_class, criterion):
+    """Cả cây và rừng báo rõ các tiêu chí hợp lệ bằng tiếng Việt."""
+    with pytest.raises(ValueError, match="gini.*entropy"):
+        model_class(criterion=criterion)
+
+
+def test_factories_pass_entropy_only_to_tree_models():
+    """Đổi tiêu chí không tác động baseline hay chuẩn hóa/k của KNN."""
+    factories = default_model_factories(criterion="entropy")
+    assert factories["DecisionTree"]().criterion == factories["RandomForest"]().criterion == "entropy"
+    assert factories["RandomForest"]().n_estimators == 25
+    assert factories["KNN"]().k == 5 and factories["KNN"]().normalization == "minmax"

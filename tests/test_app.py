@@ -156,6 +156,7 @@ def test_sample_interface_defaults_and_segmentation_keep_original_attrs(caplog):
     assert at.selectbox(key="rfm_normalization_choice").value == "minmax"
     assert next(item for item in at.selectbox if item.label == "Biến đổi trước khi chuẩn hóa").value == "log1p"
     assert next(item for item in at.number_input if item.label == "Số cụm k").value == 4
+    assert any({"WSS", "BSS", "BSS/TSS"}.issubset(item.value.columns) for item in at.dataframe)
     original_attrs = dict(at.session_state["cleaning_stats"].attrs)
     assert "net_cancellations" in original_attrs
     next(button for button in at.button if button.label == "Phân cụm").click().run()
@@ -218,3 +219,25 @@ def test_unique_cluster_names_resolve_equal_money_and_suffix_collisions():
     manual = app.unique_cluster_names(summary, {0: "Shop", 1: "Shop", 2: "Shop (1)"})
     assert len(set(manual.values())) == 3 and manual[2] == "Shop (1)"
     pd.testing.assert_frame_equal(summary, original)
+
+
+def test_churn_criterion_form_defaults_gini_and_keeps_separate_cache():
+    """Đổi entropy trong form phải tạo kết quả riêng, không ghi đè cache Gini."""
+    from streamlit.testing.v1 import AppTest
+    at = AppTest.from_file(str(app.Path(app.__file__)), default_timeout=60).run()
+    at.checkbox[0].check().run()
+    next(button for button in at.button if button.label == "Làm sạch dữ liệu").click().run()
+    at.checkbox(key="churn_enabled").check().run()
+    assert at.selectbox(key="churn_criterion").value == "gini"
+    next(button for button in at.button if button.label == "Chạy kiểm tra chéo").click().run()
+    assert not at.exception and not at.error
+    cache = at.session_state["churn_results"]
+    original_key = next(iter(cache))
+    original_gini = cache[original_key][1].copy(deep=True)
+    assert original_key[-1] == "gini"
+    at.selectbox(key="churn_criterion").select("entropy")
+    next(button for button in at.button if button.label == "Chạy kiểm tra chéo").click().run()
+    assert not at.exception and not at.error
+    cache = at.session_state["churn_results"]
+    assert {key[-1] for key in cache} == {"gini", "entropy"}
+    pd.testing.assert_frame_equal(cache[original_key][1], original_gini)

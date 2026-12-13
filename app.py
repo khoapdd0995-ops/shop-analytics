@@ -424,7 +424,8 @@ def render_segmentation():
             "smallest_cluster": "Cụm nhỏ nhất", "max_cluster_size": "Cụm lớn nhất",
             "n_customers": "Số khách",
         })
-        display_table(comparison_display.style.format({"Silhouette": "{:.4f}", "Inertia": "{:.4f}"}), hide_index=True)
+        display_table(comparison_display.style.format({"Silhouette": "{:.4f}", "Inertia": "{:.4f}", "WSS": "{:.4f}", "BSS": "{:.4f}", "BSS/TSS": "{:.4f}"}), hide_index=True)
+        st.caption("WSS (SSE) luôn giảm khi tăng k ở nghiệm tối ưu, nên không dùng riêng để chọn k; hãy tìm khuỷu của đường WSS (bài 5, slide 100). WSS và BSS khác cách chuẩn hóa không so sánh trực tiếp; chỉ so sánh tỉ lệ BSS/TSS. K-Means chạy hữu hạn có thể chưa đạt nghiệm tối ưu.")
         st.caption("Cụm nhỏ nhất bằng 0 nghĩa là có cụm rỗng. Log1p = ln(1+x), giữ giá trị 0 và mọi khách; không cắt ngoại lệ. Không so trực tiếp inertia giữa các thang đo khác nhau.")
     except ValueError as error:
         st.warning(str(error))
@@ -465,6 +466,7 @@ def render_segmentation():
             "k": "Số cụm", "silhouette": "Silhouette", "inertia": "Quán tính",
             "smallest_cluster": "Cụm nhỏ nhất",
         }), hide_index=True)
+        st.caption("WSS chính là inertia (SSE). WSS luôn giảm khi tăng k ở nghiệm tối ưu, nên tìm khuỷu thay vì dùng riêng WSS để chọn k (bài 5, slide 100). Không so trực tiếp WSS/BSS giữa các cách chuẩn hóa; chỉ so sánh BSS/TSS. K-Means chạy hữu hạn có thể chưa đạt nghiệm tối ưu.")
         figure = go.Figure()
         figure.add_trace(go.Scatter(
             x=comparison["k"], y=comparison["silhouette"],
@@ -799,6 +801,9 @@ def render_churn():
         horizon = st.number_input("Số ngày quan sát sau ngày chốt", 7, 365, 90, key="churn_horizon")
         n_splits = st.number_input("Số fold", 3, 10, 5, key="churn_folds")
         seed = st.number_input("Seed (hạt giống ngẫu nhiên)", 0, 2147483647, 42, key="churn_seed")
+        criterion = st.selectbox("Tiêu chí chia của cây", ["gini", "entropy"],
+                                 format_func=lambda value: "Gini" if value == "gini" else "Entropy",
+                                 key="churn_criterion")
         depth = st.number_input("Độ sâu tối đa của cây và rừng", 1, 20,
                                 defaults["DecisionTree"]().max_depth, key="churn_depth")
         trees = st.number_input("Số cây của rừng (tối đa 100)", 1, 100,
@@ -840,13 +845,13 @@ def render_churn():
     except ValueError as error:
         st.error(str(error))
         return
-    signature = (source, str(cutoff), horizon, n_splits, seed, depth, trees, k)
+    signature = (source, str(cutoff), horizon, n_splits, seed, depth, trees, k, criterion)
     cache = st.session_state.setdefault("churn_results", {})
     if run and signature not in cache:
         try:
             with st.spinner("Đang kiểm tra chéo; Random Forest có thể mất vài chục giây..."):
                 cache[signature] = cross_validate_models(
-                    X, y, default_model_factories(seed, max_depth=depth, n_estimators=trees, k=k),
+                    X, y, default_model_factories(seed, max_depth=depth, n_estimators=trees, k=k, criterion=criterion),
                     n_splits=n_splits, seed=seed,
                 )
         except ValueError as error:
@@ -900,7 +905,7 @@ def render_churn():
                         current_key = signature[:4] + (current_seed,) + signature[5:]
                         if current_key not in cache:
                             cache[current_key] = cross_validate_models(
-                                X, y, default_model_factories(current_seed, max_depth=depth, n_estimators=trees, k=k),
+                                X, y, default_model_factories(current_seed, max_depth=depth, n_estimators=trees, k=k, criterion=criterion),
                                 n_splits=n_splits, seed=current_seed,
                             )
                         means[current_seed] = cache[current_key][1].set_index("model").accuracy_mean.to_dict()

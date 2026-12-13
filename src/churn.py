@@ -133,6 +133,21 @@ def gini_impurity(y):
     return float(_gini_from_counts(counts))
 
 
+def _entropy_from_counts(counts):
+    """Entropy cơ số 2 đo độ lẫn nhãn; lớp có 0 mẫu đóng góp 0, không log(0)."""
+    proportions = counts / counts.sum(axis=-1, keepdims=True)
+    logarithms = np.zeros_like(proportions, dtype=float)
+    np.log2(proportions, out=logarithms, where=proportions > 0)
+    return -np.sum(proportions * logarithms, axis=-1)
+
+
+def entropy_impurity(y):
+    """Nhóm khách thuần có entropy 0; chia cây tìm mức giảm entropy (information gain)."""
+    labels = _label_vector(y, "Nhãn")
+    _, counts = np.unique(labels, return_counts=True)
+    return float(_entropy_from_counts(counts))
+
+
 def _tree_features(X):
     """Chuyển đặc trưng khách sang float và chặn dữ liệu thiếu trước khi hỏi điều kiện."""
     try:
@@ -149,26 +164,29 @@ def _tree_features(X):
 
 
 class DecisionTree:
-    """Hỏi các câu như 'khách chưa mua quá bao nhiêu ngày?' để giảm Gini.
+    """Hỏi các câu như 'khách chưa mua quá bao nhiêu ngày?' để giảm độ tạp.
 
     Tại mỗi nút, tính các ngưỡng bằng số đếm lớp cộng dồn, chọn mức giảm
-    Gini lớn nhất. Hòa trong sai số 1e-12 thì ưu tiên đặc trưng rồi ngưỡng
+    Gini hoặc entropy lớn nhất. Hòa trong sai số 1e-12 thì ưu tiên đặc trưng rồi ngưỡng
     nhỏ hơn. Lá dự đoán lớp đông nhất, hòa thì chọn nhãn nhỏ hơn.
     """
 
     def __init__(self, max_depth=5, min_samples_split=2, min_samples_leaf=1,
-                 max_features=None, seed=42):
+                 max_features=None, seed=42, criterion="gini"):
         """Giới hạn độ sâu và số mẫu để cây không học thuộc nhóm khách quá nhỏ."""
         self.max_depth = max_depth
         self.min_samples_split = min_samples_split
         self.min_samples_leaf = min_samples_leaf
         self.max_features = max_features
         self.seed = seed
+        self.criterion = criterion
         self.root_ = None
         self._validate_parameters()
 
     def _validate_parameters(self, n_features=None):
         """Kiểm tra giới hạn câu hỏi để báo lỗi tiếng Việt trước khi học cây."""
+        if not isinstance(self.criterion, str) or self.criterion not in ("gini", "entropy"):
+            raise ValueError("criterion phải là 'gini' hoặc 'entropy'.")
         for name, value, minimum in (
             ("max_depth", self.max_depth, 0),
             ("min_samples_split", self.min_samples_split, 2),
@@ -213,7 +231,11 @@ class DecisionTree:
             self.feature_importances_ /= total
         return self
 
-    def _best_split(self, X, y, counts, parent_gini):
+    def _impurity_from_counts(self, counts):
+        """Chọn Gini mặc định hoặc entropy, dùng chung cách tìm điểm chia liên tục."""
+        return _gini_from_counts(counts) if self.criterion == "gini" else _entropy_from_counts(counts)
+
+    def _best_split(self, X, y, counts, parent_impurity):
         """Đếm lớp cộng dồn cho mọi ngưỡng, tránh lặp Python qua từng khách."""
         n_samples = len(y)
         features = np.sort(self._rng.choice(
@@ -235,9 +257,9 @@ class DecisionTree:
             right_counts = counts - left_counts
             left_sizes = sizes[positions]
             right_sizes = n_samples - left_sizes
-            weighted = (left_sizes * _gini_from_counts(left_counts)
-                        + right_sizes * _gini_from_counts(right_counts)) / n_samples
-            gains = parent_gini - weighted
+            weighted = (left_sizes * self._impurity_from_counts(left_counts)
+                        + right_sizes * self._impurity_from_counts(right_counts)) / n_samples
+            gains = parent_impurity - weighted
             maximum = gains.max()
             # Các ngưỡng theo thứ tự tăng dần: lấy ngưỡng đầu khi hòa mức giảm.
             tied = np.flatnonzero((np.abs(gains - maximum) <= 1e-12) & (gains > 1e-12))
@@ -259,11 +281,12 @@ class DecisionTree:
     def _grow(self, X, y, depth):
         """Tách nhóm khách cho đến khi thuần, đủ sâu hoặc không còn câu hỏi hữu ích."""
         counts = np.bincount(y, minlength=len(self.classes_))
-        impurity = float(_gini_from_counts(counts))
+        impurity = float(self._impurity_from_counts(counts))
         node = {
             "n_samples": len(y), "counts": counts,
             "prediction": self.classes_[np.argmax(counts)],
-            "probabilities": counts / len(y), "gini": impurity,
+            "probabilities": counts / len(y), "gini": float(_gini_from_counts(counts)),
+            "impurity": impurity, "criterion": self.criterion,
             "feature": None, "threshold": None, "left": None, "right": None,
         }
         if (np.count_nonzero(counts) == 1 or depth >= self.max_depth_
@@ -395,7 +418,7 @@ class RandomForest:
     """
 
     def __init__(self, n_estimators=25, max_depth=5, min_samples_split=2,
-                 min_samples_leaf=1, max_features="sqrt", bootstrap=True, seed=42):
+                 min_samples_leaf=1, max_features="sqrt", bootstrap=True, seed=42, criterion="gini"):
         """Đặt số cây, giới hạn độ sâu và cách lấy mẫu để rừng không học không giới hạn."""
         self.n_estimators = n_estimators
         self.max_depth = max_depth
@@ -403,17 +426,18 @@ class RandomForest:
         self.min_samples_leaf = min_samples_leaf
         self.max_features = max_features
         self.bootstrap = bootstrap
+        self.criterion = criterion
         self.seed = seed
         self.estimators_ = []
         self._is_fitted = False
         self._validate_parameters()
 
     def _new_tree(self, seed):
-        """Dùng lại DecisionTree hiện có để mọi cây giữ đúng quy tắc chia Gini."""
+        """Dùng lại DecisionTree, truyền cùng tiêu chí Gini/entropy cho mọi cây."""
         return DecisionTree(
             max_depth=self.max_depth, min_samples_split=self.min_samples_split,
             min_samples_leaf=self.min_samples_leaf, max_features=self.max_features,
-            seed=seed,
+            seed=seed, criterion=self.criterion,
         )
 
     def _validate_parameters(self, n_features=None):
@@ -755,7 +779,7 @@ def cross_validate_models(X, y, model_factories, n_splits=5, seed=42):
     return by_fold, pd.DataFrame(summary_rows)
 
 
-def default_model_factories(seed=42, *, max_depth=3, n_estimators=25, k=5):
+def default_model_factories(seed=42, *, max_depth=3, n_estimators=25, k=5, criterion="gini"):
     """Bốn mô hình với tham số cố định trước, không chọn theo kết quả kiểm tra chéo.
 
     KNN dùng min-max bên trong fit của từng fold, tránh rò rỉ thông tin test.
@@ -765,8 +789,8 @@ def default_model_factories(seed=42, *, max_depth=3, n_estimators=25, k=5):
         raise ValueError("Seed phải là số nguyên không âm.")
     return {
         "baseline": lambda: MajorityClassifier(),
-        "DecisionTree": lambda: DecisionTree(max_depth=max_depth, seed=seed),
-        "RandomForest": lambda: RandomForest(n_estimators=n_estimators, max_depth=max_depth, seed=seed),
+        "DecisionTree": lambda: DecisionTree(max_depth=max_depth, seed=seed, criterion=criterion),
+        "RandomForest": lambda: RandomForest(n_estimators=n_estimators, max_depth=max_depth, seed=seed, criterion=criterion),
         "KNN": lambda: KNNClassifier(k=k, weights="uniform", normalization="minmax"),
     }
 
