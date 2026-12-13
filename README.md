@@ -60,7 +60,6 @@ src/            Đọc/làm sạch, thống kê, chuẩn hóa, RFM, luật, dự
 tests/          Ví dụ nhỏ tính tay và kiểm thử hồi quy
 scripts/        Chạy đối chiếu, benchmark trên dữ liệu thật
 data/           File mẫu; dữ liệu thật và báo cáo cục bộ bị Git bỏ qua
-prompts/        Prompt theo từng bước, minh chứng quá trình làm với công cụ AI
 docs/images/    Ảnh minh họa giao diện
 ```
 
@@ -266,4 +265,4 @@ Báo cáo ghi ra `data/compare_cleaning_report.txt` và in lên màn hình. Các
 
 Nguồn UCI, bản tải Kaggle và dòng trích dẫn được ghi tại mục 2.1; cần ghi nguồn khi dùng dữ liệu. Số liệu minh họa lấy từ báo cáo cục bộ nêu ở mục 6.
 
-Thư mục `prompts/` giữ các prompt đã dùng với công cụ AI theo từng bước, làm minh chứng quá trình. Chỉ thực hiện bước được cho phép, kiểm tra rồi báo cáo; người học cần đọc và giải thích được thuật toán, lựa chọn dữ liệu và các hạn chế trên.
+Dự án có dùng công cụ AI hỗ trợ viết code theo từng bước; kết quả được kiểm tra lại bằng test và tính tay, các quyết định phương pháp do tác giả lựa chọn.
