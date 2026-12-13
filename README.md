@@ -26,7 +26,9 @@
 - **Online Retail**: 541.909 dòng, 8 cột, từ **01/12/2010 đến 09/12/2011**. Nguồn gốc: **Dr Daqing Chen, London South Bank University**, đăng trên [UCI Machine Learning Repository](https://archive.ics.uci.edu/dataset/352/online-retail). Bản dùng để tải là [bản trên Kaggle của tunguz](https://www.kaggle.com/datasets/tunguz/online-retail), ghi giấy phép CC0; trang UCI gốc ghi CC BY 4.0. Giữ thông tin nguồn khi sử dụng dữ liệu.
 - Người dùng **tự tải** dữ liệu thật. Giao diện nhận CSV hoặc XLSX; script so sánh đọc `data/online_retail.csv` với các cột InvoiceNo, StockCode, Description, Quantity, InvoiceDate, UnitPrice, CustomerID, Country. File thật **không đưa vào Git**, đã nằm trong `.gitignore`; chỉ file mẫu được giữ lại.
 
-Trích dẫn: [DÁN TRÍCH DẪN TỪ NÚT Cite TRÊN TRANG UCI]
+Trích dẫn: Chen, D. (2015). *Online Retail* [Dataset]. UCI Machine Learning Repository. [https://doi.org/10.24432/C5BW33](https://doi.org/10.24432/C5BW33)
+
+Bài báo giới thiệu tập dữ liệu: Chen, D., Sain, S. L., & Guo, K. (2012). Data mining for the online retail industry: A case study of RFM model-based customer segmentation using data mining. *Journal of Database Marketing & Customer Strategy Management*, 19(3).
 
 ### 2.2. Các quyết định làm sạch
 
