@@ -50,7 +50,10 @@ Trích dẫn: [DÁN TRÍCH DẪN TỪ NÚT Cite TRÊN TRANG UCI]
 - Đối trừ đơn hủy theo **LIFO**: trừ vào lần mua gần nhất, có ngày nhỏ hơn hoặc bằng ngày hủy, cùng khách và cùng sản phẩm; giữ giá dòng mua. Ghép được **7.484 / 8.905 dòng hủy (84,04%)** trong báo cáo 21B/21C. Chỉ bỏ dòng hủy sẽ làm Monetary phình: khách **12346** mua rồi hủy hết 74.215 sản phẩm; khách **16446** có đơn 80.995 sản phẩm bị hủy hết, phần mua còn lại chỉ 2,90.
 - **Dự đoán rời bỏ không đối trừ hủy**: dùng bản sạch riêng, chỉ bỏ dòng hủy và giữ dòng mua. Đối trừ toàn kỳ có **736 lượt ghép xuyên ngày chốt**, làm đặc trưng biết thông tin tương lai. Khi so B với C, accuracy trung bình đổi dưới **1 điểm phần trăm** (cây khoảng 0,61; rừng 0,93; KNN 0,47 điểm). Đây là đối chiếu có tập khách khác nhau, không phải phép đo tác động riêng của một yếu tố.
 - **Không xóa khách ngoại lệ**: IQR đánh dấu khoảng **6,5–8%** dòng theo đại lượng trong lần kiểm tra dữ liệu thật; nhiều giá trị lớn có thể là giao dịch mua sỉ hợp lệ. Dấu IQR chỉ là gợi ý kiểm tra, không chứng minh dữ liệu sai. Cho chọn **log1p = ln(1+x)** thay vì xóa khách.
-- Mặc định **min-max + log1p** vì bài giảng dạy min-max và dùng thang log cho phân phối lệch; đây là quyết định phương pháp, không chọn theo điểm cao nhất. Z-score không log tạo cụm nhỏ nhất chỉ **22/22/11/4/6 khách** ở k = 2/3/4/5/6. Tên nhóm dựa trên mức R/F/M của cụm so với trung vị toàn bộ khách, không gắn cố định với mã cụm; người dùng sửa được.
+- Mặc định **min-max + log1p** vì bài giảng dạy min-max và dùng thang log cho phân phối lệch; đây là quyết định phương pháp, không chọn theo điểm cao nhất. Z-score không log tạo cụm nhỏ nhất chỉ **22/22/11/4/6 khách** ở k = 2/3/4/5/6.
+- **Tên nhóm dựa trên đặc điểm, không theo mã cụm**. So R/F/M trung bình cụm trên thang gốc với trung vị toàn bộ khách: **thấp** khi dưới trung vị, **cao** từ trung vị đến dưới 3 lần trung vị, **rất cao** từ 3 lần trung vị trở lên. Nếu trung vị bằng 0: số âm là thấp, 0 là cao, dương là rất cao, không chia cho 0. Tên được chọn theo quy tắc ưu tiên dưới đây, vẫn sửa tay được và luôn được phân biệt khi trùng. Chỉ thay nhãn mô tả, không thay RFM hay kết quả K-Means. API `summarize_clusters(reference="mean")` giữ cách tóm tắt hai mức cũ; giao diện dùng `reference="median"` với ba mức.
+- Gợi ý tên theo thứ tự ưu tiên: (1) R thấp, F hoặc M rất cao → **Khách vàng**; (2) R thấp, F và M cao → **Khách thường xuyên, mức chi vừa**; (3) cả ba thấp → **Khách mới hoặc chi ít**; (4) R rất cao, F và M cao trở lên → **Khách giá trị cao lâu chưa quay lại**; (5) R cao, F và M cao trở lên → **Khách giá trị khá, đang xa dần**; (6) R cao/rất cao, F và M thấp → **Khách ít mua lâu chưa quay lại**; còn lại → **Khách nhóm trung gian**. Người dùng vẫn sửa tay được. Tên trùng được phân biệt theo Monetary trung bình bằng hậu tố **chi nhiều hơn/chi ít hơn**, hoặc đánh số nếu nhiều cụm/bằng tiền; tên nhập tay trùng cũng được xử lý để mọi bảng, biểu đồ và CSV dùng tên duy nhất.
+- Đối chiếu bước 22B: trung vị thực của 4.324 khách sau làm sạch/đối trừ, ngày chốt 10/12/2011 là **R = 51, F = 2, M = 652,995**. Với trung bình cụm A (64,1; 3,1; 1174), B (15,8; 2,8; 859), C (10,3; 13,8; 7719), D (228,6; 1,4; 435): A là **Khách giá trị khá, đang xa dần**, B là **Khách thường xuyên, mức chi vừa**, C là **Khách vàng**, D là **Khách ít mua lâu chưa quay lại**. Đây là tên tính từ đặc điểm, không phải ánh xạ cố định A/B/C/D trong code.
 - **Nhãn rời bỏ** = không mua trong `horizon_days` (mặc định 90) sau ngày chốt. Đặc trưng chỉ dùng giao dịch trước ngày chốt; cửa sổ nhãn là `[cutoff, cutoff + horizon_days)`. Chỉ dùng cửa sổ được quan sát đầy đủ. Chuẩn hóa cho mô hình chỉ tính từ tập train của từng fold.
 
 ## Kết quả trên dữ liệu thật
@@ -66,7 +69,7 @@ Số dưới đây giữ nguyên từ `data/compare_cleaning_report.txt` của *
 
 Baseline trong lần chạy này luôn đoán ở lại nên Precision, Recall, F1 của lớp rời bỏ bằng 0 theo quy ước. Với dữ liệu khác, baseline vẫn theo lớp số đông của tập train, có thể là lớp rời bỏ.
 
-Bảng phân cụm dưới đây dùng **cấu hình B lịch sử của báo cáo 21C** (đối trừ, loại danh sách mã tự phát hiện lúc đó), **4.324 khách**, RFM ngày chốt 10/12/2011. Silhouette được lấy mẫu tối đa 3.000 khách với seed cố định; cụm nhỏ nhất tính trên toàn bộ khách. Mặc định giao diện bước 22 giữ thêm hai mã sản phẩm thật, không ghi đè các số liệu lịch sử này.
+Bảng phân cụm lịch sử dùng **cấu hình B** (đối trừ và loại mã dịch vụ): **4.324 khách**, ngày chốt RFM 10/12/2011. Silhouette lấy mẫu tối đa 3.000 khách với seed cố định; cụm nhỏ nhất tính trên toàn bộ khách. Số liệu giữ nguyên theo báo cáo; giao diện hiện giữ thêm hai mã sản phẩm thật.
 
 | Chuẩn hóa | Biến đổi | k | Silhouette | Cụm nhỏ nhất |
 | --- | --- | ---: | ---: | ---: |
@@ -108,14 +111,14 @@ Có thể tái lập báo cáo cục bộ (cần file dữ liệu thật):
 
 ## Kiểm thử
 
-**506 test**: 476 test hồi quy giữ nguyên, thêm 30 test định dạng giao diện, ngày, attrs, tên nhóm, biểu đồ và luồng giao diện không cần server. Không dùng thư viện học máy làm đáp án đối chiếu; ví dụ nhỏ được tính tay.
+**540 test đã đạt** theo kết quả chạy pytest thực tế: kiểm thử hồi quy, định dạng giao diện, ngày, attrs, tên nhóm, biểu đồ và luồng giao diện không cần server. Có test cho mọi tổ hợp RFM ba mức, từng nhánh ưu tiên đặt tên, tên trùng/sửa tay và trung vị bằng 0. Không dùng thư viện học máy làm đáp án đối chiếu; ví dụ nhỏ được tính tay.
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests -q -p no:cacheprovider
 .\.venv\Scripts\python.exe -c "import ast; ast.parse(open('app.py', encoding='utf-8').read())"
 ```
 
-Để giữ file tạm trong project, thêm `--basetemp=.pytest_tmp_buoc22` vào lệnh pytest (thư mục này chỉ dành cho test và được pytest dọn khi chạy lại). Cấm import **sklearn, scipy, mlxtend** trong `src/`, `tests/`, `scripts/`, `app.py`. Thư viện cho phép: pandas, numpy, plotly, streamlit, openpyxl, pytest. Giao diện đã kiểm tra với **Streamlit 1.68.0**.
+Cấm import **sklearn, scipy, mlxtend** trong `src/`, `tests/`, `scripts/`, `app.py`. Thư viện cho phép: pandas, numpy, plotly, streamlit, openpyxl, pytest. Giao diện đã kiểm tra với **Streamlit 1.68.0**.
 
 ## Quy trình làm việc
 

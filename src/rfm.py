@@ -339,13 +339,28 @@ def compare_rfm_normalizations(rfm, k_min=2, k_max=6, *, seed=42):
     return pd.concat(tables, ignore_index=True)
 
 
+def classify_rfm_levels(values, median):
+    """So giá trị RFM gốc với trung vị: thấp, cao, rất cao (>= 3 lần).
+
+    Đầu vào số đã được kiểm tra bởi hàm tóm tắt. Với trung vị 0, số âm là
+    thấp, 0 là cao, số dương là rất cao; không chia cho 0 hay gắn rất cao cho 0.
+    """
+    values = np.asarray(values, dtype=float)
+    very_high = values > 0 if median == 0 else values >= 3 * median
+    return np.where(very_high, "rất cao", np.where(values >= median, "cao", "thấp"))
+
+
 def summarize_clusters(
     rfm, *, cluster_col="cluster", r_col="Recency", f_col="Frequency", m_col="Monetary", reference="mean"
 ):
     """Tóm tắt số khách, phần trăm và trung bình RFM gốc để chủ shop so sánh nhóm.
 
-    Chỉ mô tả 'cao' khi trung bình cụm >= mốc mean hoặc median toàn bộ khách, còn lại
-    là 'thấp'; không tự đặt tên nhóm. Chỉ trả các cụm thực sự có khách,
+    Với reference='median': thấp khi < trung vị, cao khi từ trung vị đến dưới
+    3 lần trung vị, rất cao khi >= 3 lần trung vị, trên thang RFM gốc.
+    Nếu trung vị bằng 0: giá trị âm là thấp, bằng 0 là cao, dương là rất cao
+    (không coi nhóm toàn số 0 là rất cao và không chia cho 0).
+    reference='mean' giữ hai mức cao/thấp để tương thích cách tóm tắt cũ.
+    Không tự đặt tên nhóm. Chỉ trả các cụm thực sự có khách,
     kể cả nhãn không liên tiếp hoặc categorical có cụm không được dùng.
     """
     if not isinstance(reference, str) or reference not in ("mean", "median"):
@@ -375,7 +390,10 @@ def summarize_clusters(
     )
     result.insert(1, "percentage", result["customer_count"] / len(working) * 100)
     for label, column in (("R", r_col), ("F", f_col), ("M", m_col)):
-        result[f"{label}_level"] = np.where(
-            result[f"{label}_mean"] >= getattr(working[column], reference)(), "cao", "thấp"
-        )
+        benchmark = getattr(working[column], reference)()
+        averages = result[f"{label}_mean"]
+        levels = np.where(averages >= benchmark, "cao", "thấp")
+        if reference == "median":
+            levels = classify_rfm_levels(averages, benchmark)
+        result[f"{label}_level"] = levels
     return result

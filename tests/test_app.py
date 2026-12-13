@@ -107,7 +107,7 @@ def test_default_service_exclusions_keep_real_products_available():
     assert values[1:3] == ["DCGSSGIRL", "DCGSSBOY"]
 
 
-@pytest.mark.parametrize("levels", list(product(("cao", "thấp"), repeat=3)))
+@pytest.mark.parametrize("levels", list(product(("cao", "thấp", "rất cao"), repeat=3)))
 def test_suggest_cluster_name_depends_on_characteristics_not_cluster_id(levels):
     """Mọi tổ hợp đặc điểm đều có tên độc lập với số thứ tự cụm."""
     row = dict(zip(("R_level", "F_level", "M_level"), levels))
@@ -117,8 +117,8 @@ def test_suggest_cluster_name_depends_on_characteristics_not_cluster_id(levels):
 
 def test_names_follow_median_levels_when_cluster_ids_are_swapped():
     """Đổi mã cụm không đổi tên nhóm có cùng đặc điểm so với trung vị."""
-    frame = pd.DataFrame({"Recency": [1, 2, 100, 200], "Frequency": [4, 5, 1, 1],
-                          "Monetary": [400, 500, 10, 20], "cluster": [0, 0, 1, 1]})
+    frame = pd.DataFrame({"Recency": [1, 2, 100, 200, 300, 400], "Frequency": [4, 5, 1, 1, 1, 1],
+                          "Monetary": [400, 500, 10, 20, 30, 40], "cluster": [0, 0, 1, 1, 1, 1]})
     summary = summarize_clusters(frame, reference="median")
     swapped = summarize_clusters(frame.assign(cluster=1-frame.cluster), reference="median")
     assert app.suggest_cluster_name(summary.loc[0]) == "Khách vàng"
@@ -161,8 +161,60 @@ def test_sample_interface_defaults_and_segmentation_keep_original_attrs(caplog):
     next(button for button in at.button if button.label == "Phân cụm").click().run()
     assert not at.exception and not at.error
     result = at.session_state["segmentation_result"]
-    for cluster, row in result["summary"].iterrows():
-        assert at.text_input(key=f"cluster_name_{cluster}").value == app.suggest_cluster_name(row)
+    suggested_names = app.unique_cluster_names(result["summary"])
+    for cluster in result["summary"].index:
+        assert at.text_input(key=f"cluster_name_{cluster}").value == suggested_names[cluster]
+    assert len(set(result["names"].values())) == len(result["names"])
+    clusters = list(result["summary"].index)
+    at.text_input(key=f"cluster_name_{clusters[0]}").set_value("Tên tự chọn").run()
+    at.text_input(key=f"cluster_name_{clusters[1]}").set_value("Tên tự chọn").run()
+    manual_names = at.session_state["segmentation_result"]["names"]
+    assert len(set(manual_names.values())) == len(manual_names)
+    assert all(manual_names[cluster].startswith("Tên tự chọn") for cluster in clusters[:2])
+    assert not at.exception and not at.error
     assert at.session_state["cleaning_stats"].attrs == original_attrs
     assert "Could not serialize pd.DataFrame.attrs" not in caplog.text
     assert "replace `use_container_width`" not in caplog.text
+
+
+@pytest.mark.parametrize("r, f, m, expected", [
+    ("thấp", "rất cao", "thấp", "Khách vàng"),
+    ("thấp", "thấp", "rất cao", "Khách vàng"),
+    ("thấp", "cao", "cao", "Khách thường xuyên, mức chi vừa"),
+    ("thấp", "thấp", "thấp", "Khách mới hoặc chi ít"),
+    ("rất cao", "cao", "cao", "Khách giá trị cao lâu chưa quay lại"),
+    ("rất cao", "rất cao", "rất cao", "Khách giá trị cao lâu chưa quay lại"),
+    ("cao", "cao", "rất cao", "Khách giá trị khá, đang xa dần"),
+    ("cao", "thấp", "thấp", "Khách ít mua lâu chưa quay lại"),
+    ("rất cao", "thấp", "thấp", "Khách ít mua lâu chưa quay lại"),
+    ("thấp", "cao", "thấp", "Khách nhóm trung gian"),
+    ("cao", "thấp", "rất cao", "Khách nhóm trung gian"),
+])
+def test_cluster_name_priority_rules(r, f, m, expected):
+    """Đối chiếu từng nhánh ưu tiên và trường hợp trung gian bằng tay."""
+    assert app.suggest_cluster_name({"R_level": r, "F_level": f, "M_level": m}) == expected
+
+
+def test_unique_cluster_names_follow_money_not_cluster_numbers():
+    """Cụm chi nhiều hơn nhận hậu tố tương ứng dù đổi thứ tự hoặc mã cụm."""
+    summary = pd.DataFrame({"R_level": ["thấp"]*2, "F_level": ["rất cao"]*2,
+        "M_level": ["cao"]*2, "M_mean": [1000, 7000], "R_mean": [10, 20], "F_mean": [10, 20]}, index=[7, 2])
+    names = app.unique_cluster_names(summary)
+    assert names == {7: "Khách vàng (chi ít hơn)", 2: "Khách vàng (chi nhiều hơn)"}
+    assert app.unique_cluster_names(summary.iloc[::-1]) == names
+    assert app.unique_cluster_names(summary, {7: "Shop", 2: "Shop"}) == {
+        7: "Shop (chi ít hơn)", 2: "Shop (chi nhiều hơn)"}
+
+
+def test_unique_cluster_names_resolve_equal_money_and_suffix_collisions():
+    """Tên sửa tay trùng hoặc đã có hậu tố vẫn phải duy nhất, không sửa số liệu."""
+    summary = pd.DataFrame({"R_level": ["thấp"]*3, "F_level": ["cao"]*3,
+        "M_level": ["cao"]*3, "M_mean": [1000]*3, "R_mean": [1, 2, 3], "F_mean": [2]*3})
+    original = summary.copy(deep=True)
+    names = app.unique_cluster_names(summary)
+    assert len(set(names.values())) == 3
+    assert list(names.values()) == ["Khách thường xuyên, mức chi vừa (1)",
+        "Khách thường xuyên, mức chi vừa (2)", "Khách thường xuyên, mức chi vừa (3)"]
+    manual = app.unique_cluster_names(summary, {0: "Shop", 1: "Shop", 2: "Shop (1)"})
+    assert len(set(manual.values())) == 3 and manual[2] == "Shop (1)"
+    pd.testing.assert_frame_equal(summary, original)

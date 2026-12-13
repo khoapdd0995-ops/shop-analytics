@@ -127,21 +127,53 @@ def display_table(data, **kwargs):
 
 
 def suggest_cluster_name(row):
-    """Đặt tên theo mức R/F/M so trung vị, tuyệt đối không dựa vào mã cụm."""
-    levels = tuple(row.get(f"{name}_level") for name in ("R", "F", "M"))
-    names = {
-        ("thấp", "cao", "cao"): "Khách vàng",
-        ("thấp", "cao", "thấp"): "Khách thân thiết",
-        ("thấp", "thấp", "cao"): "Khách gần đây chi tiêu cao",
-        ("thấp", "thấp", "thấp"): "Khách mua gần đây",
-        ("cao", "cao", "cao"): "Khách giá trị cao lâu chưa quay lại",
-        ("cao", "cao", "thấp"): "Khách thường mua lâu chưa quay lại",
-        ("cao", "thấp", "cao"): "Khách ít mua chi tiêu cao lâu chưa quay lại",
-        ("cao", "thấp", "thấp"): "Khách ít mua lâu chưa quay lại",
-    }
-    if levels not in names:
-        raise ValueError("Mức R, F, M để gợi ý tên phải là 'cao' hoặc 'thấp'.")
-    return names[levels]
+    """Ưu tiên từng quy tắc R/F/M ba mức, không đặt tên theo số thứ tự cụm."""
+    r, f, m = (row.get(f"{name}_level") for name in ("R", "F", "M"))
+    if any(level not in ("thấp", "cao", "rất cao") for level in (r, f, m)):
+        raise ValueError("Mức R, F, M phải là 'thấp', 'cao' hoặc 'rất cao'.")
+    if r == "thấp" and "rất cao" in (f, m):
+        return "Khách vàng"
+    if r == "thấp" and f == m == "cao":
+        return "Khách thường xuyên, mức chi vừa"
+    if r == "thấp" and f == m == "thấp":
+        return "Khách mới hoặc chi ít"
+    if r == "rất cao" and f != "thấp" and m != "thấp":
+        return "Khách giá trị cao lâu chưa quay lại"
+    if r == "cao" and f != "thấp" and m != "thấp":
+        return "Khách giá trị khá, đang xa dần"
+    if r in ("cao", "rất cao") and f == m == "thấp":
+        return "Khách ít mua lâu chưa quay lại"
+    return "Khách nhóm trung gian"
+
+
+def unique_cluster_names(summary, names=None):
+    """Phân biệt tên trùng theo M trung bình; áp dụng cả tên gợi ý lẫn tên sửa tay.
+
+    Hai cụm khác mức tiền dùng hậu tố chi ít/nhiều hơn. Khi có nhiều cụm hoặc
+    bằng tiền, đánh số theo M, R, F tăng dần; không gắn tên kinh doanh với mã cụm.
+    """
+    bases = {cluster: str((names or {}).get(cluster, "")).strip() or suggest_cluster_name(row)
+             for cluster, row in summary.iterrows()}
+    used = set()
+    reserved = set(bases.values())
+    result = {}
+    for base in dict.fromkeys(bases.values()):
+        members = [cluster for cluster in summary.index if bases[cluster] == base]
+        ordered = summary.loc[members].sort_values(["M_mean", "R_mean", "F_mean"], kind="stable")
+        for position, cluster in enumerate(ordered.index, 1):
+            candidate = base
+            if len(members) == 2 and ordered.M_mean.nunique() == 2:
+                candidate += " (chi ít hơn)" if position == 1 else " (chi nhiều hơn)"
+            elif len(members) > 1:
+                candidate += f" ({position})"
+            suffix = 1
+            original = candidate
+            while candidate in used or (candidate != base and candidate in reserved):
+                candidate = f"{original} ({suffix})"
+                suffix += 1
+            result[cluster] = candidate
+            used.add(candidate)
+    return result
 
 
 def fold_accuracy_figure(by_fold):
@@ -493,14 +525,18 @@ def render_segmentation():
         return
     st.subheader("Đặt tên nhóm")
     st.caption("Tên gợi ý dựa trên mức R/F/M so với trung vị toàn bộ khách, không dựa vào mã cụm. Bạn có thể sửa tên; đây là mô tả tham khảo, không phải kết luận kinh doanh.")
-    names = {}
+    suggested_names = unique_cluster_names(result["summary"])
+    entered_names = {}
     for cluster in result["summary"].index:
-        suggested_name = suggest_cluster_name(result["summary"].loc[cluster])
+        suggested_name = suggested_names[cluster]
         label = st.text_input(
             f"Tên nhóm cho cụm {cluster}", value=suggested_name,
             key=f"cluster_name_{cluster}",
         ).strip()
-        names[cluster] = label or suggested_name
+        entered_names[cluster] = label or suggested_name
+    names = unique_cluster_names(result["summary"], entered_names)
+    if names != entered_names:
+        st.caption("Có tên nhập trùng nhau; bảng, biểu đồ và CSV dùng thêm hậu tố theo mức chi tiêu để phân biệt từng nhóm.")
     result["names"] = names
     summary = result["summary"].copy()
     smallest = int(summary["customer_count"].min())
@@ -516,7 +552,6 @@ def render_segmentation():
     if len(summary) < k:
         st.warning(f"Yêu cầu {k} cụm nhưng chỉ có {len(summary)} cụm có khách, có thể do RFM trùng nhau. Hãy cân nhắc giảm k.")
     st.subheader("Đặc điểm từng cụm")
-    st.caption("Trung bình RFM dùng thang gốc; cao nghĩa là lớn hơn hoặc bằng trung vị toàn bộ khách, còn lại là thấp. R cao nghĩa là khách lâu chưa quay lại; không tự kết luận khách tốt hay xấu.")
     summary_labels = {
         "customer_count": "Số khách", "percentage": "Tỉ lệ (%)",
         "R_mean": "R trung bình", "F_mean": "F trung bình", "M_mean": "M trung bình",
@@ -531,6 +566,7 @@ def render_segmentation():
         }),
         hide_index=True,
     )
+    st.caption("Trung bình RFM dùng thang gốc: 'thấp' là dưới trung vị; 'cao' là từ trung vị đến dưới 3 lần trung vị; 'rất cao' là từ 3 lần trung vị trở lên. Khi trung vị bằng 0: bằng 0 là cao, dương là rất cao. R rất cao biểu thị lâu chưa quay lại; không tự kết luận khách tốt hay xấu.")
     st.caption(f"Inertia trên RFM chuẩn hóa: {result['inertia']:.4f}; số vòng của lần chạy tốt nhất: {result['iterations']}.")
     st.plotly_chart(px.bar(
         summary, x="display_group", y="customer_count", color="display_group",

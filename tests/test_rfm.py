@@ -505,3 +505,29 @@ def test_summary_reference_mean_and_median(values, clusters, expected_mean):
     assert summarize_clusters(rfm).loc[0, "R_mean"] == expected_mean
     assert summarize_clusters(rfm).loc[0, "R_level"] == "thấp"
     assert summarize_clusters(rfm, reference="median").loc[0, "R_level"] == "cao"
+def test_median_three_levels_exact_boundaries_keep_numeric_summary():
+    """Trung vị 10: 0 thấp, 10 và 29 cao, 30 và 31 rất cao; tổng không đổi."""
+    from src.rfm import classify_rfm_levels
+    values = [0, 10, 10, 10, 29, 30, 31]
+    rfm = pd.DataFrame({"Recency": values, "Frequency": values, "Monetary": values, "cluster": range(7)})
+    result = summarize_clusters(rfm, reference="median")
+    expected = ["thấp", "cao", "cao", "cao", "cao", "rất cao", "rất cao"]
+    assert classify_rfm_levels(values, 10).tolist() == expected
+    for key in ("R", "F", "M"):
+        assert result[f"{key}_level"].tolist() == expected
+        assert result[f"{key}_mean"].tolist() == values
+    assert result.customer_count.sum() == 7
+
+
+def test_median_zero_levels_and_names_are_meaningful():
+    """Trung vị 0: nhóm toàn 0 là cao, nhóm dương rất cao, không chia cho 0."""
+    from src.rfm import classify_rfm_levels
+    from app import suggest_cluster_name
+    rfm = pd.DataFrame({"Recency": [0, 0, 0, 1], "Frequency": [0, 0, 0, 2],
+                        "Monetary": [0, 0, 0, 3], "cluster": [0, 0, 0, 1]})
+    result = summarize_clusters(rfm, reference="median")
+    assert classify_rfm_levels([-1, 0, 1], 0).tolist() == ["thấp", "cao", "rất cao"]
+    for key in ("R", "F", "M"):
+        assert result[f"{key}_level"].tolist() == ["cao", "rất cao"]
+    assert suggest_cluster_name(result.loc[0]) == "Khách giá trị khá, đang xa dần"
+    assert suggest_cluster_name(result.loc[1]) == "Khách giá trị cao lâu chưa quay lại"
