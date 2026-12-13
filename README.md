@@ -1,16 +1,76 @@
 # Web phân tích khách hàng cho shop nhỏ
 
-Bài tập môn **Khai thác dữ liệu, Trường Đại học Giao thông vận tải**. Ứng dụng Streamlit giúp cửa hàng nhỏ đọc lịch sử đơn hàng và hiểu khách hàng. Không dùng scikit-learn hay thư viện học máy có sẵn: các thuật toán được tự viết bằng **numpy và pandas**.
+Ứng dụng Streamlit đọc lịch sử đơn hàng, phân tích hành vi mua và hỗ trợ chủ shop hiểu khách hàng.
 
-## Chức năng
+| Thông tin | Nội dung |
+| --- | --- |
+| Môn học | Khai thác dữ liệu — Trường Đại học Giao thông vận tải |
+| Bài toán | Phân khúc khách hàng, gợi ý combo sản phẩm, dự đoán khách rời bỏ |
+| Dữ liệu | Đơn hàng mẫu và Online Retail |
+| Giao diện | Streamlit |
+| Ràng buộc | Không dùng scikit-learn hay thư viện học máy có sẵn; tự viết bằng numpy và pandas |
 
-- Tải CSV/Excel `.xlsx`, chọn cột và làm sạch dữ liệu.
-- Tổng quan chất lượng dữ liệu, thống kê mô tả, phân phối và sản phẩm bán chạy.
-- Phân khúc khách hàng bằng RFM + K-Means; so sánh silhouette và kích thước cụm.
-- Tìm luật kết hợp Apriori, gợi ý combo bằng support, confidence, lift.
-- Dự đoán khách rời bỏ bằng cây quyết định, rừng ngẫu nhiên, KNN; so với baseline số đông bằng kiểm tra chéo phân tầng.
+## 1. Mục tiêu dự án
 
-## Đối chiếu với bài giảng
+- **Phân khúc khách hàng:** RFM + K-Means; xem đặc điểm, kích thước và độ phân tán của nhóm.
+- **Gợi ý combo sản phẩm:** Apriori với support, confidence, lift.
+- **Dự đoán khách rời bỏ:** cây quyết định, rừng ngẫu nhiên, KNN; so với baseline số đông bằng kiểm tra chéo phân tầng.
+
+Ứng dụng nhận CSV/Excel `.xlsx`, cho chọn cột, làm sạch và xem tổng quan chất lượng dữ liệu, thống kê mô tả, phân phối, sản phẩm bán chạy. Mọi thuật toán tự viết bằng numpy và pandas, không dùng thư viện học máy có sẵn.
+
+## 2. Dữ liệu sử dụng và xử lý
+
+### 2.1. Nguồn dữ liệu
+
+- `data/sample_orders.csv`: dữ liệu mẫu nhỏ, **40 khách**, chỉ để chạy thử. Dữ liệu được dựng quá sạch; ở cấu hình chạy thử, các luật thu được có confidence 1.0, không phản ánh độ khó của dữ liệu thật.
+- **Online Retail**: 541.909 dòng, 8 cột, từ **01/12/2010 đến 09/12/2011**. Nguồn gốc: **Dr Daqing Chen, London South Bank University**, đăng trên [UCI Machine Learning Repository](https://archive.ics.uci.edu/dataset/352/online-retail). Bản dùng để tải là [bản trên Kaggle của tunguz](https://www.kaggle.com/datasets/tunguz/online-retail), ghi giấy phép CC0; trang UCI gốc ghi CC BY 4.0. Giữ thông tin nguồn khi sử dụng dữ liệu.
+- Người dùng **tự tải** dữ liệu thật. Giao diện nhận CSV hoặc XLSX; script so sánh đọc `data/online_retail.csv` với các cột InvoiceNo, StockCode, Description, Quantity, InvoiceDate, UnitPrice, CustomerID, Country. File thật **không đưa vào Git**, đã nằm trong `.gitignore`; chỉ file mẫu được giữ lại.
+
+Trích dẫn: [DÁN TRÍCH DẪN TỪ NÚT Cite TRÊN TRANG UCI]
+
+### 2.2. Các quyết định làm sạch
+
+- Bỏ dòng thiếu mã khách vì không thể gắn lịch sử mua cho đúng người. Có tùy chọn bỏ dòng trùng hoàn toàn; hạn chế là có thể xóa nhầm lần quét lặp hợp lệ.
+- Gợi ý loại mã dịch vụ theo quy tắc **StockCode không chứa chữ số**, danh sách sửa được. Mặc định giữ **DCGSSBOY, DCGSSGIRL** vì là sản phẩm thật. Hai mã chỉ có **24 dòng** trong Online Retail, cả **24 dòng thiếu mã khách** và đã bị loại khi bỏ dòng thiếu mã khách; kết quả không phụ thuộc việc giữ hay loại hai mã này. **C2** có chữ số nên không tự được phát hiện; người dùng có thể chọn thêm.
+- Đối trừ đơn hủy theo **LIFO**: trừ vào lần mua gần nhất, có ngày nhỏ hơn hoặc bằng ngày hủy, cùng khách và cùng sản phẩm; giữ giá dòng mua. Ghép được **7.484 / 8.905 dòng hủy (84,04%)** trong báo cáo đối chiếu. Chỉ bỏ dòng hủy sẽ làm Monetary phình: khách **12346** mua rồi hủy hết 74.215 sản phẩm; khách **16446** có đơn 80.995 sản phẩm bị hủy hết, phần mua còn lại chỉ 2,90.
+- **Dự đoán rời bỏ không đối trừ hủy**: dùng bản sạch riêng, chỉ bỏ dòng hủy và giữ dòng mua. Đối trừ toàn kỳ có **736 lượt ghép xuyên ngày chốt**, làm đặc trưng biết thông tin tương lai. Khi so B với C, accuracy trung bình đổi dưới **1 điểm phần trăm** (cây khoảng 0,61; rừng 0,93; KNN 0,47 điểm). Đây là đối chiếu có tập khách khác nhau, không phải phép đo tác động riêng của một yếu tố.
+- **Không xóa khách ngoại lệ**: IQR đánh dấu khoảng **6,5–8%** dòng theo đại lượng trong lần kiểm tra dữ liệu thật; nhiều giá trị lớn có thể là giao dịch mua sỉ hợp lệ. Dấu IQR chỉ là gợi ý kiểm tra, không chứng minh dữ liệu sai. Cho chọn **log1p = ln(1+x)** thay vì xóa khách.
+
+- **Nhãn rời bỏ** = không mua trong `horizon_days` (mặc định 90) sau ngày chốt. Đặc trưng chỉ dùng giao dịch trước ngày chốt; cửa sổ nhãn là `[cutoff, cutoff + horizon_days)`. Chỉ dùng cửa sổ được quan sát đầy đủ. Chuẩn hóa cho mô hình chỉ tính từ tập train của từng fold.
+
+### 2.3. Chuẩn hóa và đặt tên nhóm
+
+- Mặc định **min-max + log1p** vì bài giảng dạy min-max và dùng thang log cho phân phối lệch; đây là quyết định phương pháp, không chọn theo điểm cao nhất. Z-score không log tạo cụm nhỏ nhất chỉ **22/22/11/4/6 khách** ở k = 2/3/4/5/6.
+- **Tên nhóm** theo R/F/M trung bình cụm trên thang gốc: **thấp** < trung vị; **cao** từ trung vị đến dưới 3 lần trung vị; **rất cao** ≥ 3 lần trung vị. Trung vị 0: âm là thấp, 0 là cao, dương là rất cao. Tên không theo mã cụm, sửa tay được; tên trùng được thêm hậu tố theo Monetary trung bình hoặc đánh số.
+- **Ưu tiên đặt tên**: (1) R thấp, F hoặc M rất cao → **Khách vàng**; (2) R thấp, F/M đều cao → **Khách thường xuyên, mức chi vừa**; (3) cả ba thấp → **Khách mới hoặc chi ít**; (4) R rất cao, F/M cao trở lên → **Khách giá trị cao lâu chưa quay lại**; (5) R cao, F/M cao trở lên → **Khách giá trị khá, đang xa dần**; (6) R cao/rất cao, F/M thấp → **Khách ít mua lâu chưa quay lại**; còn lại → **Khách nhóm trung gian**.
+
+- **Ví dụ bốn cụm** (trung vị thật và ngày chốt xem mục 6): A (64,1; 3,1; 1174) → **Khách giá trị khá, đang xa dần**; B (15,8; 2,8; 859) → **Khách thường xuyên, mức chi vừa**; C (10,3; 13,8; 7719) → **Khách vàng**; D (228,6; 1,4; 435) → **Khách ít mua lâu chưa quay lại**.
+
+## 3. Cấu trúc thư mục
+
+Giữ nguyên cấu trúc dự án; `docs/images/` dành cho ảnh minh họa giao diện.
+
+```text
+app.py          Giao diện và định dạng hiển thị
+AGENTS.md       Quy tắc, phạm vi và kế hoạch từng bước
+requirements.txt
+src/            Đọc/làm sạch, thống kê, chuẩn hóa, RFM, luật, dự đoán
+tests/          Ví dụ nhỏ tính tay và kiểm thử hồi quy
+scripts/        Chạy đối chiếu, benchmark trên dữ liệu thật
+data/           File mẫu; dữ liệu thật và báo cáo cục bộ bị Git bỏ qua
+prompts/        Prompt theo từng bước, minh chứng quá trình làm với công cụ AI
+docs/images/    Ảnh minh họa giao diện
+```
+
+## 4. Điểm nhấn kỹ thuật
+
+- **Tự viết bằng numpy/pandas:** kiểm thử bằng ví dụ nhỏ tính tay, không dùng thư viện học máy làm đáp án đối chiếu.
+- **Chống rò rỉ thông tin:** dự đoán dùng bản sạch không đối trừ đơn hủy; đặc trưng chỉ từ trước ngày chốt, nhãn nhìn cửa sổ được quan sát đầy đủ sau ngày chốt.
+- **Có mốc so sánh:** baseline theo lớp số đông của train, kiểm tra chéo phân tầng; các mô hình dùng cùng fold trong mỗi lần so sánh.
+- **Chuẩn hóa trên train:** tính tham số từ train rồi áp dụng cho test của từng fold.
+- **Cache giao diện:** đọc file, dựng giỏ hàng, Apriori, so sánh cụm và bản sạch riêng cho dự đoán; khóa kết quả dự đoán gồm cả tiêu chí chia cây.
+
+## 5. Đối chiếu với bài giảng
 
 Phạm vi đối chiếu là 5 bài giảng đã học; các nội dung bổ sung được tách rõ:
 
@@ -22,34 +82,10 @@ Phạm vi đối chiếu là 5 bài giảng đã học; các nội dung bổ sun
 | K-Means, SSE (= WSS), WSS/BSS, đường khuỷu (bài 5; slide 93, 100) | Silhouette, chỉ số đánh giá nội bộ bổ sung |
 | — | Luật kết hợp Apriori: support, confidence, lift |
 
-**Chỉ số đánh giá cụm theo bài giảng là SSE (WSS), BSS và đường khuỷu; silhouette nằm ngoài bài giảng.** Trên cùng dữ liệu dùng phân cụm: WSS + BSS = TSS, với TSS là tổng bình phương khoảng cách đến tâm chung. WSS giảm khi tăng k ở nghiệm tối ưu nên không dùng riêng để chọn k; K-Means chạy hữu hạn có thể chưa đạt tối ưu. WSS/BSS giữa các cách chuẩn hóa không so trực tiếp; chỉ so sánh tỉ lệ BSS/TSS. Khi TSS = 0, quy ước tỉ lệ bằng 0.
+Chỉ số theo bài giảng là **SSE (WSS), BSS và đường khuỷu**; silhouette là chỉ số nội bộ bổ sung ngoài bài giảng. Cách đọc chỉ số xem mục 6.
 
-## Chạy trên Windows
-
-Mở terminal PowerShell tại thư mục project. Nếu chưa có `.venv`, tạo bằng lệnh đầu bên dưới (cần cài Python có trình khởi chạy `py`). Có thể dùng **Python: Create Environment → Venv** trong VS Code thay thế. Sau khi tạo, mọi lệnh đều gọi trực tiếp Python của `.venv`, không cần kích hoạt môi trường.
-
-```powershell
-py -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m streamlit run app.py
-```
-
-Chọn file mẫu hoặc tải file, ánh xạ các cột rồi bấm **Làm sạch dữ liệu**. Mặc định phân khúc: **min-max + log1p, k = 4**; vẫn có thể đổi. Bấm **Phân cụm** để xem kết quả. Mở ô **Mở phần dự đoán khách rời bỏ** khi cần so sánh mô hình; dữ liệu dự đoán được chuẩn bị riêng và cache.
-
-## Cấu trúc thư mục
-
-```text
-app.py          Giao diện và định dạng hiển thị
-AGENTS.md       Quy tắc, phạm vi và kế hoạch từng bước
-requirements.txt
-src/            Đọc/làm sạch, thống kê, chuẩn hóa, RFM, luật, dự đoán
-tests/          Ví dụ nhỏ tính tay và kiểm thử hồi quy
-scripts/        Chạy đối chiếu, benchmark trên dữ liệu thật
-data/           File mẫu; dữ liệu thật và báo cáo cục bộ bị Git bỏ qua
-prompts/        Prompt theo từng bước, minh chứng quá trình làm với công cụ AI
-```
-
-## Ánh xạ thuật toán
+<details>
+<summary>Bảng ánh xạ thuật toán: hàm/lớp, file và tham số mặc định thật</summary>
 
 Tham số dưới đây đọc từ chữ ký hàm/lớp và cách giao diện gọi, phân biệt mặc định API với mặc định giao diện:
 
@@ -65,28 +101,11 @@ Tham số dưới đây đọc từ chữ ký hàm/lớp và cách giao diện g
 
 Chưa có tự động tìm siêu tham số, dừng sớm bằng tập validation, khởi tạo K-Means++ hay cắt tỉa cây sau huấn luyện; không giả định các tính năng này đã được cài đặt.
 
-## Dữ liệu
+</details>
 
-- `data/sample_orders.csv`: dữ liệu mẫu nhỏ, **40 khách**, chỉ để chạy thử. Dữ liệu được dựng quá sạch; ở cấu hình chạy thử, các luật thu được có confidence 1.0, không phản ánh độ khó của dữ liệu thật.
-- **Online Retail**: 541.909 dòng, 8 cột, từ **01/12/2010 đến 09/12/2011**. Nguồn gốc: **Dr Daqing Chen, London South Bank University**, đăng trên [UCI Machine Learning Repository](https://archive.ics.uci.edu/dataset/352/online-retail). Bản dùng để tải là [bản trên Kaggle của tunguz](https://www.kaggle.com/datasets/tunguz/online-retail), ghi giấy phép CC0; trang UCI gốc ghi CC BY 4.0. Giữ thông tin nguồn khi sử dụng dữ liệu.
-- Người dùng **tự tải** dữ liệu thật. Giao diện nhận CSV hoặc XLSX; script so sánh đọc `data/online_retail.csv` với các cột InvoiceNo, StockCode, Description, Quantity, InvoiceDate, UnitPrice, CustomerID, Country. File thật **không đưa vào Git**, đã nằm trong `.gitignore`; chỉ file mẫu được giữ lại.
+## 6. Kết quả trên dữ liệu thật
 
-Trích dẫn: [DÁN TRÍCH DẪN TỪ NÚT Cite TRÊN TRANG UCI]
-
-## Quyết định xử lý dữ liệu
-
-- Bỏ dòng thiếu mã khách vì không thể gắn lịch sử mua cho đúng người. Có tùy chọn bỏ dòng trùng hoàn toàn; hạn chế là có thể xóa nhầm lần quét lặp hợp lệ.
-- Gợi ý loại mã dịch vụ theo quy tắc **StockCode không chứa chữ số**, danh sách sửa được. Mặc định giữ **DCGSSBOY, DCGSSGIRL** vì là sản phẩm thật. Hai mã chỉ có **24 dòng** trong Online Retail, cả **24 dòng thiếu mã khách** và đã bị loại khi bỏ dòng thiếu mã khách; kết quả không phụ thuộc việc giữ hay loại hai mã này. **C2** có chữ số nên không tự được phát hiện; người dùng có thể chọn thêm.
-- Đối trừ đơn hủy theo **LIFO**: trừ vào lần mua gần nhất, có ngày nhỏ hơn hoặc bằng ngày hủy, cùng khách và cùng sản phẩm; giữ giá dòng mua. Ghép được **7.484 / 8.905 dòng hủy (84,04%)** trong báo cáo 21B/21C. Chỉ bỏ dòng hủy sẽ làm Monetary phình: khách **12346** mua rồi hủy hết 74.215 sản phẩm; khách **16446** có đơn 80.995 sản phẩm bị hủy hết, phần mua còn lại chỉ 2,90.
-- **Dự đoán rời bỏ không đối trừ hủy**: dùng bản sạch riêng, chỉ bỏ dòng hủy và giữ dòng mua. Đối trừ toàn kỳ có **736 lượt ghép xuyên ngày chốt**, làm đặc trưng biết thông tin tương lai. Khi so B với C, accuracy trung bình đổi dưới **1 điểm phần trăm** (cây khoảng 0,61; rừng 0,93; KNN 0,47 điểm). Đây là đối chiếu có tập khách khác nhau, không phải phép đo tác động riêng của một yếu tố.
-- **Không xóa khách ngoại lệ**: IQR đánh dấu khoảng **6,5–8%** dòng theo đại lượng trong lần kiểm tra dữ liệu thật; nhiều giá trị lớn có thể là giao dịch mua sỉ hợp lệ. Dấu IQR chỉ là gợi ý kiểm tra, không chứng minh dữ liệu sai. Cho chọn **log1p = ln(1+x)** thay vì xóa khách.
-- Mặc định **min-max + log1p** vì bài giảng dạy min-max và dùng thang log cho phân phối lệch; đây là quyết định phương pháp, không chọn theo điểm cao nhất. Z-score không log tạo cụm nhỏ nhất chỉ **22/22/11/4/6 khách** ở k = 2/3/4/5/6.
-- **Tên nhóm** theo R/F/M trung bình cụm trên thang gốc: **thấp** < trung vị; **cao** từ trung vị đến dưới 3 lần trung vị; **rất cao** ≥ 3 lần trung vị. Trung vị 0: âm là thấp, 0 là cao, dương là rất cao. Tên không theo mã cụm, sửa tay được; tên trùng được thêm hậu tố theo Monetary trung bình hoặc đánh số.
-- **Ưu tiên đặt tên**: (1) R thấp, F hoặc M rất cao → **Khách vàng**; (2) R thấp, F/M đều cao → **Khách thường xuyên, mức chi vừa**; (3) cả ba thấp → **Khách mới hoặc chi ít**; (4) R rất cao, F/M cao trở lên → **Khách giá trị cao lâu chưa quay lại**; (5) R cao, F/M cao trở lên → **Khách giá trị khá, đang xa dần**; (6) R cao/rất cao, F/M thấp → **Khách ít mua lâu chưa quay lại**; còn lại → **Khách nhóm trung gian**.
-- **Ví dụ**: 4.324 khách, ngày chốt 10/12/2011, trung vị **R=51, F=2, M=652,995**. A (64,1; 3,1; 1174) → **Khách giá trị khá, đang xa dần**; B (15,8; 2,8; 859) → **Khách thường xuyên, mức chi vừa**; C (10,3; 13,8; 7719) → **Khách vàng**; D (228,6; 1,4; 435) → **Khách ít mua lâu chưa quay lại**.
-- **Nhãn rời bỏ** = không mua trong `horizon_days` (mặc định 90) sau ngày chốt. Đặc trưng chỉ dùng giao dịch trước ngày chốt; cửa sổ nhãn là `[cutoff, cutoff + horizon_days)`. Chỉ dùng cửa sổ được quan sát đầy đủ. Chuẩn hóa cho mô hình chỉ tính từ tập train của từng fold.
-
-## Kết quả trên dữ liệu thật
+### Dự đoán khách rời bỏ
 
 Số dưới đây giữ nguyên từ `data/compare_cleaning_report.txt`, không chọn tham số theo kết quả. Cấu hình dự đoán chính thức **C**: loại mã dịch vụ, không đối trừ hủy; **3.368 khách**, **1.449 rời bỏ (43,02%)**, ngày chốt **11/09/2011**, horizon 90 ngày, 5 fold, seed 42. Theo mặc định thật của giao diện: cây/rừng **Gini, độ sâu 3**; rừng **25 cây**; KNN **k=5, min-max** tính trên train. Entropy chỉ là tùy chọn tham khảo, không thay bảng kết quả chính.
 
@@ -99,7 +118,12 @@ Số dưới đây giữ nguyên từ `data/compare_cleaning_report.txt`, không
 
 Baseline trong lần chạy này luôn đoán ở lại nên Precision, Recall, F1 của lớp rời bỏ bằng 0 theo quy ước. Với dữ liệu khác, baseline vẫn theo lớp số đông của tập train, có thể là lớp rời bỏ.
 
-Bảng phân cụm lịch sử dùng **cấu hình B** (đối trừ và loại mã dịch vụ): **4.324 khách**, ngày chốt RFM 10/12/2011. Silhouette lấy mẫu tối đa 3.000 khách với seed cố định; cụm nhỏ nhất tính trên toàn bộ khách. Số liệu không đổi khi giữ DCGSSBOY/DCGSSGIRL, vì cả 24 dòng của hai mã đã bị loại do thiếu mã khách.
+### Phân cụm khách hàng
+
+Bảng phân cụm lịch sử dùng **cấu hình B** (đối trừ và loại mã dịch vụ): **4.324 khách**, ngày chốt RFM 10/12/2011. Silhouette lấy mẫu tối đa 3.000 khách với seed cố định; cụm nhỏ nhất tính trên toàn bộ khách. Số liệu không đổi khi giữ DCGSSBOY/DCGSSGIRL, vì cả 24 dòng của hai mã đã bị loại do thiếu mã khách. Trung vị thật: **R=51, F=2, M=652,995**; ví dụ tên nhóm xem mục 2.3.
+
+<details>
+<summary>Bảng silhouette bốn tổ hợp chuẩn hóa và cách đọc WSS/BSS</summary>
 
 | Chuẩn hóa | Biến đổi | k | Silhouette | Cụm nhỏ nhất |
 | --- | --- | ---: | ---: | ---: |
@@ -124,22 +148,72 @@ Bảng phân cụm lịch sử dùng **cấu hình B** (đối trừ và loại 
 | Z-score | log1p | 5 | 0,319004 | 376 |
 | Z-score | log1p | 6 | 0,313007 | 330 |
 
-Có thể tái lập báo cáo cục bộ (cần file dữ liệu thật):
+**Chỉ số đánh giá cụm theo bài giảng là SSE (WSS), BSS và đường khuỷu; silhouette nằm ngoài bài giảng.** Trên cùng dữ liệu dùng phân cụm: WSS + BSS = TSS, với TSS là tổng bình phương khoảng cách đến tâm chung. WSS giảm khi tăng k ở nghiệm tối ưu nên không dùng riêng để chọn k; K-Means chạy hữu hạn có thể chưa đạt tối ưu. WSS/BSS giữa các cách chuẩn hóa không so trực tiếp; chỉ so sánh tỉ lệ BSS/TSS. Khi TSS = 0, quy ước tỉ lệ bằng 0.
+
+| Chỉ số | Ý nghĩa trên thang biến đổi/chuẩn hóa dùng phân cụm |
+| --- | --- |
+| WSS (SSE, inertia) | Tổng bình phương khoảng cách từ điểm đến tâm cụm của nó |
+| BSS | Tổng số điểm từng cụm nhân bình phương khoảng cách từ tâm cụm đến tâm chung |
+| TSS | Tổng bình phương khoảng cách từ mọi điểm đến tâm chung; WSS + BSS = TSS |
+| BSS/TSS | Tỉ lệ độ phân tán giữa các cụm trong tổng độ phân tán |
+
+README giữ nguyên số liệu đã có, chưa có bảng số WSS/BSS thực nghiệm để chép lại. Các giá trị WSS, BSS và BSS/TSS hiện trong hai bảng so sánh trên giao diện.
+
+</details>
+
+### Ảnh minh họa giao diện
+
+![Làm sạch dữ liệu](docs/images/01_lam_sach.png)
+
+*Lựa chọn cột, xử lý đơn hủy và thống kê làm sạch.*
+
+![Phân khúc khách hàng](docs/images/02_phan_khuc.png)
+
+*RFM, so sánh số cụm và đặc điểm nhóm khách hàng.*
+
+![Luật kết hợp](docs/images/03_luat.png)
+
+*Luật mua chung và gợi ý sản phẩm mua kèm.*
+
+![Dự đoán khách rời bỏ](docs/images/04_du_doan.png)
+
+*So sánh mô hình và ma trận nhầm lẫn trên cùng các fold.*
+
+Các ảnh được tham chiếu theo tên dự kiến; nếu chưa có file thì cần bổ sung ảnh chụp giao diện thật, không dùng ảnh giả.
+
+## 7. Hướng dẫn chạy
+
+### A. Cài đặt
+
+Mở PowerShell tại thư mục project. Nếu chưa có `.venv`, tạo bằng lệnh đầu bên dưới (cần cài Python có trình khởi chạy `py`). Có thể dùng **Python: Create Environment → Venv** trong VS Code thay thế. Sau khi tạo, mọi lệnh gọi trực tiếp Python của `.venv`, không cần kích hoạt.
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\compare_cleaning.py
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-## Hạn chế
+### B. Chạy web
 
-- Mẫu 40 khách quá ít để so sánh mô hình đáng tin; dữ liệu thật mới có ý nghĩa cho đánh giá này.
-- Silhouette khoảng **0,33–0,45** với min-max + log1p cho thấy cấu trúc cụm yếu. Phân khúc dùng để mô tả, không phải những nhóm tách rạch ròi; **không dùng silhouette để tự chọn k**. Giao diện chỉ thông báo k có điểm cao nhất để tham khảo.
-- Cửa sổ nhãn **11/09–09/12/2011** trùng mùa mua sắm Giáng sinh, có thể làm lệch cách hiểu rời bỏ.
-- Accuracy **0,66–0,67** còn khiêm tốn: ít đặc trưng, độ sâu mặc định 3, chưa chứng minh hiệu quả kinh doanh.
-- LIFO chỉ khớp khoảng **84%** dòng hủy; không có mã tham chiếu hoàn trả nên ghép gần nhất chưa chắc là đơn được hoàn thật.
-- Kết quả là **hiệu năng kiểm tra chéo**, không phải hiệu năng triển khai thật hoặc kiểm chứng dự báo trên một giai đoạn tương lai độc lập.
+```powershell
+.\.venv\Scripts\python.exe -m streamlit run app.py
+```
 
-## Kiểm thử
+Chọn **Dùng file mẫu data/sample_orders.csv** hoặc tải CSV/Excel dữ liệu thật. Với Online Retail, chọn:
+
+| Vai trò | Cột/lựa chọn |
+| --- | --- |
+| Mã đơn | InvoiceNo |
+| Mã khách | CustomerID |
+| Ngày mua | InvoiceDate |
+| Mã sản phẩm | StockCode |
+| Số lượng | Quantity |
+| Đơn giá | UnitPrice |
+| Tiền tố đơn hủy | C |
+| Cột sản phẩm cho luật kết hợp | Description |
+
+Bấm **Làm sạch dữ liệu**, rồi **Phân cụm** để xem nhóm khách. Mặc định phân khúc: **min-max + log1p, k = 4**, vẫn đổi được. Bấm **Tìm luật** để xem sản phẩm mua chung. Mở ô **Mở phần dự đoán khách rời bỏ** khi cần so sánh mô hình; bản sạch dự đoán được chuẩn bị riêng và cache. Cấu hình đánh giá dữ liệu thật ghi tập trung tại mục 6.
+
+### C. Chạy test và kiểm tra cấm import
 
 **564 test đã đạt** theo kết quả chạy pytest thực tế: kiểm thử hồi quy, định dạng giao diện, ngày, attrs, tên nhóm, biểu đồ và luồng giao diện không cần server. Có test cho mọi tổ hợp RFM ba mức, từng nhánh ưu tiên đặt tên, tên trùng/sửa tay, trung vị bằng 0; WSS/BSS/TSS; Gini/entropy, information gain và cache riêng theo tiêu chí. Không dùng thư viện học máy làm đáp án đối chiếu; ví dụ nhỏ được tính tay.
 
@@ -150,6 +224,44 @@ Có thể tái lập báo cáo cục bộ (cần file dữ liệu thật):
 
 Cấm import **sklearn, scipy, mlxtend** trong `src/`, `tests/`, `scripts/`, `app.py`. Thư viện cho phép: pandas, numpy, plotly, streamlit, openpyxl, pytest. Giao diện đã kiểm tra với **Streamlit 1.68.0**.
 
-## Quy trình làm việc
+Kiểm tra câu lệnh import trong mã nguồn, không quét môi trường `.venv`:
+
+```powershell
+@'
+import ast
+from pathlib import Path
+paths = [Path("app.py")] + [p for root in ("src", "tests", "scripts") for p in Path(root).rglob("*.py")]
+violations = []
+for path in paths:
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8-sig"))):
+        names = [alias.name for alias in node.names] if isinstance(node, ast.Import) else [node.module or ""] if isinstance(node, ast.ImportFrom) else []
+        violations.extend((str(path), name) for name in names if name.split(".")[0] in {"sklearn", "scipy", "mlxtend"})
+assert not violations, violations
+print("Không có import bị cấm.")
+'@ | .\.venv\Scripts\python.exe -
+```
+
+### D. Tái lập báo cáo
+
+Cần file dữ liệu thật tại đường dẫn ở mục 2.1:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\compare_cleaning.py
+```
+
+Báo cáo ghi ra `data/compare_cleaning_report.txt` và in lên màn hình. Các số chính và cấu hình đối chiếu xem mục 6.
+
+## 8. Hạn chế
+
+- Mẫu 40 khách quá ít để so sánh mô hình đáng tin; dữ liệu thật mới có ý nghĩa cho đánh giá này.
+- Silhouette khoảng **0,33–0,45** với min-max + log1p cho thấy cấu trúc cụm yếu. Phân khúc dùng để mô tả, không phải những nhóm tách rạch ròi; **không dùng silhouette để tự chọn k**. Giao diện chỉ thông báo k có điểm cao nhất để tham khảo.
+- Cửa sổ nhãn **11/09–09/12/2011** trùng mùa mua sắm Giáng sinh, có thể làm lệch cách hiểu rời bỏ.
+- Accuracy **0,66–0,67** còn khiêm tốn: ít đặc trưng, độ sâu mặc định 3, chưa chứng minh hiệu quả kinh doanh.
+- LIFO chỉ khớp khoảng **84%** dòng hủy; không có mã tham chiếu hoàn trả nên ghép gần nhất chưa chắc là đơn được hoàn thật.
+- Kết quả là **hiệu năng kiểm tra chéo**, không phải hiệu năng triển khai thật hoặc kiểm chứng dự báo trên một giai đoạn tương lai độc lập.
+
+## 9. Trích dẫn và quy trình làm việc
+
+Nguồn UCI, bản tải Kaggle và dòng trích dẫn chờ điền được giữ tại mục 2.1; cần ghi nguồn khi dùng dữ liệu. Số liệu minh họa lấy từ báo cáo cục bộ nêu ở mục 6.
 
 Thư mục `prompts/` giữ các prompt đã dùng với công cụ AI theo từng bước, làm minh chứng quá trình. Chỉ thực hiện bước được cho phép, kiểm tra rồi báo cáo; người học cần đọc và giải thích được thuật toán, lựa chọn dữ liệu và các hạn chế trên.
