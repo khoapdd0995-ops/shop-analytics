@@ -7,3 +7,7 @@ __pycache__/
 
 data/*
 !data/sample_orders.csv
+
+tmp/
+
+tmp/
