@@ -1,7 +1,6 @@
 # BÁO CÁO ĐỒ ÁN MÔN KHAI THÁC DỮ LIỆU (DATA MINING)
 **Đề tài:** Web phân tích khách hàng cho cửa hàng nhỏ (Shop Analytics)
 **Tập dữ liệu:** Online Retail (UCI Machine Learning Repository, id 352)
-**Trường:** Đại học Giao thông vận tải
 
 ## 1.1. GIỚI THIỆU (INTRODUCTION)
 ### 1.1.1. Định nghĩa bài toán (Problem Definition)
