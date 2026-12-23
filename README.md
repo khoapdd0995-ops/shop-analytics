@@ -8,6 +8,7 @@
 | Bài toán | Phân khúc khách hàng, gợi ý combo sản phẩm, dự đoán khách rời bỏ |
 | Dữ liệu | Đơn hàng mẫu và Online Retail |
 | Giao diện | Streamlit |
+| Báo cáo | [docs/BAO_CAO.md](docs/BAO_CAO.md) |
 | Ràng buộc | Không dùng scikit-learn hay thư viện học máy có sẵn; tự viết bằng numpy và pandas |
 
 ## 1. Mục tiêu dự án
@@ -55,7 +56,6 @@ Giữ nguyên cấu trúc dự án; `docs/images/` dành cho ảnh minh họa gi
 
 ```text
 app.py          Giao diện và định dạng hiển thị
-AGENTS.md       Quy tắc, phạm vi và kế hoạch từng bước
 requirements.txt
 src/            Đọc/làm sạch, thống kê, chuẩn hóa, RFM, luật, dự đoán
 tests/          Ví dụ nhỏ tính tay và kiểm thử hồi quy
@@ -66,6 +66,7 @@ data/           File mẫu; dữ liệu thật và báo cáo cục bộ bị Git
     sample_orders.csv        Đơn hàng giả để kiểm tra bằng tay
     online_retail_sample.csv Dữ liệu thật rút gọn được giữ trong Git
     online_retail.csv        Bộ đầy đủ tự tải, bị Git bỏ qua
+docs/BAO_CAO.md Báo cáo đồ án chi tiết
 docs/images/    Ảnh minh họa giao diện
 ```
 
